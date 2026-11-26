@@ -78,39 +78,38 @@ class Test_Class_Fuctions extends WP_UnitTestCase
     {
         $this->expectNotToPerformAssertions();
 
-        // Verify against a configured (non-empty) secret: a correctly signed
-        // payment must pass. The order_id attribute resolves to '' because the
-        // fake order has no stored Razorpay order id, so the signed payload is
-        // '|' . razorpay_payment_id.
-        $secret = 'test_key_secret';
+        // verifySignature now requires a stored Razorpay order id, so the test
+        // order carries one and the signed payload binds to it.
+        $order = wc_create_order();
+        $orderId = $order->get_id();
+        update_post_meta($orderId, 'razorpay_order_id' . $orderId, 'razorpay_order_id');
 
-        $this->instance->shouldReceive('getRazorpayApiInstance')->andReturnUsing(
-            function () use ($secret) {
-                return new \Razorpay\Api\Api('key_id', $secret);
-            });
+        $this->instance->shouldReceive('getSetting')->with('key_id')->andReturn('key_id');
+        $this->instance->shouldReceive('getSetting')->with('key_secret')->andReturn('key_secret');
 
         $_POST['razorpay_payment_id'] = 'razorpay_payment_id';
-        $_POST['razorpay_signature']  = hash_hmac('sha256', '|razorpay_payment_id', $secret);
-        $_POST['razorpay_order_id']   = 'razorpay_order_id';
+        $_POST['razorpay_signature'] = hash_hmac('sha256', 'razorpay_order_id|razorpay_payment_id', 'key_secret');
 
-        $this->instance->verifySignature('orderId');
+        $this->instance->verifySignature($orderId);
     }
 
     public function testInvalidverifySignature()
     {
         $this->expectException(SignatureVerificationError::class);
 
-        // Configured secret, but the signature does not match -> rejected.
-        $this->instance->shouldReceive('getRazorpayApiInstance')->andReturnUsing(
-            function () {
-                return new \Razorpay\Api\Api('key_id', 'test_key_secret');
-            });
+        // Configured secret and a stored Razorpay order id, but the signature
+        // does not match -> rejected.
+        $order = wc_create_order();
+        $orderId = $order->get_id();
+        update_post_meta($orderId, 'razorpay_order_id' . $orderId, 'razorpay_order_id');
+
+        $this->instance->shouldReceive('getSetting')->with('key_id')->andReturn('key_id');
+        $this->instance->shouldReceive('getSetting')->with('key_secret')->andReturn('key_secret');
 
         $_POST['razorpay_payment_id'] = 'razorpay_payment_id';
-        $_POST['razorpay_signature']  = 'razorpay_signature';
-        $_POST['razorpay_order_id']   = 'razorpay_order_id';
+        $_POST['razorpay_signature'] = 'razorpay_signature';
 
-        $this->instance->verifySignature('orderId');
+        $this->instance->verifySignature($orderId);
     }
 
     public function testVerifySignatureFailsClosedOnEmptySecret()
