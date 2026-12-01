@@ -1088,6 +1088,21 @@ function woocommerce_razorpay_init()
             return $webhook;
         }
 
+        /**
+         * Without both API keys no Razorpay order can be created and no callback can be verified, so the gateway
+         * is not offered at checkout. Limited to this gateway id: add-ons that extend the class keep their own rule.
+         */
+        public function is_available()
+        {
+            if ($this->id === 'razorpay' &&
+                (empty($this->getSetting('key_id')) || empty($this->getSetting('key_secret'))))
+            {
+                return false;
+            }
+
+            return parent::is_available();
+        }
+
         public function admin_options()
         {
             echo '<h3>'.__('Razorpay Payment Gateway', $this->id) . '</h3>';
@@ -1521,7 +1536,8 @@ function woocommerce_razorpay_init()
                 ];
                 $trackObject->rzpTrackDataLake('razorpay.order.amount.validation.failed', $properties);
 
-                return "RAZORPAY ERROR: Order fetch failed with the message '$message'";
+                // Not verified: the caller creates a fresh Razorpay order instead of reusing this one
+                return false;
             }
 
             $orderCreationData = $this->getOrderCreationData($orderId);
@@ -2081,6 +2097,14 @@ EOT;
                     $success = true;
                     $razorpayPaymentId = sanitize_text_field($_POST[self::RAZORPAY_PAYMENT_ID]);
 
+                    // A valid signature stays valid for ever, so a callback can be replayed after the payment was
+                    // refunded (for example by a failed wallet or gift card promotion) or has failed
+                    if ($this->isPaymentRefundedOrFailed($razorpayPaymentId))
+                    {
+                        $success = false;
+                        $error = 'WOOCOMMERCE_ERROR: Payment to Razorpay Failed. The payment is refunded or failed.';
+                    }
+
                     $cartHash = get_transient(RZP_1CC_CART_HASH.$orderId);
 
                     if ($cartHash != false)
@@ -2154,9 +2178,10 @@ EOT;
                 exit;
             }
 
-            $this->updateOrder($order, $success, $error, $razorpayPaymentId, null);
+            $finalised = $this->updateOrder($order, $success, $error, $razorpayPaymentId, null);
 
-            if ($success)
+            // false: another run holds this order, so the queue row stays open for the webhook cron
+            if ($success && $finalised !== false)
             {
                 try
                 {
@@ -2195,6 +2220,31 @@ EOT;
             $this->redirectUser($order);
         }
 
+        /**
+         * True when Razorpay reports the payment as refunded or failed. If the payment cannot be fetched this
+         * returns false: the verified signature already proves the payment was authorised, and a Razorpay outage
+         * must not leave a paid order unpaid.
+         */
+        public function isPaymentRefundedOrFailed($razorpayPaymentId)
+        {
+            try
+            {
+                $payment = $this->getRazorpayApiInstance()->payment->fetch($razorpayPaymentId);
+
+                $status = $payment['status'];
+            }
+            catch (Exception $e)
+            {
+                rzpLogError("Payment status check failed for $razorpayPaymentId : " . $e->getMessage());
+
+                return false;
+            }
+
+            rzpLogInfo("Payment status check for $razorpayPaymentId : $status");
+
+            return in_array($status, array('refunded', 'failed'), true);
+        }
+
         protected function redirectUser($order)
         {
             // PLUG-04: an order the gift card check blocked (for example by the webhook cron, before this callback)
@@ -2216,6 +2266,12 @@ EOT;
 
             global $woocommerce;
 
+            // With a blank key secret the HMAC key is empty, so anyone can compute a signature that verifies
+            if (empty($this->getSetting('key_secret')))
+            {
+                throw new Errors\SignatureVerificationError('Razorpay key secret is not configured');
+            }
+
             $api = $this->getRazorpayApiInstance();
 
             $attributes = array(
@@ -2234,7 +2290,14 @@ EOT;
                 $razorpayOrderId = get_post_meta($orderId, $sessionKey, true);
             }
 
-            $attributes[self::RAZORPAY_ORDER_ID] = $razorpayOrderId?? '';
+            // The signature binds the payment to the Razorpay order this plugin created for the order. Without a
+            // stored id (for example an order placed with another gateway) there is nothing to bind it to.
+            if (empty($razorpayOrderId))
+            {
+                throw new Errors\SignatureVerificationError('No Razorpay order is stored for this order');
+            }
+
+            $attributes[self::RAZORPAY_ORDER_ID] = $razorpayOrderId;
             rzpLogInfo("verifySignature attr");
             rzpLogInfo(json_encode($attributes));
             $api->utility->verifyPaymentSignature($attributes);
@@ -2281,9 +2344,12 @@ EOT;
          * Modifies existing order and handles success case
          *
          * @param $success, & $order
+         * @return false|null false when the order was left for the run that already holds its lock
          */
         public function updateOrder(& $order, $success, $errorMessage, $razorpayPaymentId, $virtualAccountId = null, $webhook = false)
         {
+            $orderLock = null;
+
             try
             {
                 global $woocommerce;
@@ -2302,6 +2368,26 @@ EOT;
 
                 if ($success === true)
                 {
+                    // One run finalises an order. The callback and the webhook run in separate processes, so the
+                    // claim has to be atomic and has to come before any side effect (transfers, debits, emails).
+                    // Callers treat false as "not finalised".
+                    if ($this->acquireLock("order_$orderId") === false)
+                    {
+                        rzpLogInfo("updateOrder: orderId $orderId is under process by another run, not completing");
+
+                        return false;
+                    }
+
+                    $orderLock = "order_$orderId";
+
+                    // The run that held the lock before this one may have completed the order already
+                    if ($this->isOrderPaidInDatabase($orderId))
+                    {
+                        rzpLogInfo("updateOrder: orderId $orderId was already completed by another run");
+
+                        return;
+                    }
+
                     try
                     {
                         if ($this->isHposEnabled) {
@@ -2316,18 +2402,11 @@ EOT;
                         {
                             rzpLogInfo("Order details update initiated step 1 for the orderId: $orderId");
 
-                            //To verify whether the 1cc update order function already under execution or not
-                            if(get_transient('wc_order_under_process_'.$orderId) === false)
+                            // false only when the gift card check blocked the order (PLUG-04)
+                            if ($this->update1ccOrderWC($order, $orderId, $razorpayPaymentId) === false)
                             {
-                                rzpLogInfo("Order details update initiated step 2 for the orderId: $orderId");
-
-                                // false only when the gift card check blocked the order (PLUG-04)
-                                if ($this->update1ccOrderWC($order, $orderId, $razorpayPaymentId) === false)
-                                {
-                                    return;
-                                }
+                                return;
                             }
-
                         }
                     } catch (Exception $e) {
                         $message = $e->getMessage();
@@ -2424,6 +2503,111 @@ EOT;
                 ];
                 $trackObject->rzpTrackDataLake('razorpay.update.order.failed', $properties);
             }
+            finally
+            {
+                // Not reached when a step exits the request (a promotion refund redirects and exits): the lock then
+                // stays until it expires, so no other run completes an order whose payment was just refunded.
+                if ($orderLock !== null)
+                {
+                    $this->releaseLock($orderLock);
+                }
+            }
+        }
+
+        const LOCK_OPTION_PREFIX = 'rzp_wc_lock_';
+
+        // Seconds after which a lock left behind by a dead request can be taken over. Longer than a request is
+        // allowed to run on common hosts; a run that outlives it could be overtaken while still working.
+        const LOCK_TTL = 300;
+
+        // Locks this request holds: name => expiry stored in the row
+        protected $heldLocks = array();
+
+        /**
+         * Claim a lock that only one PHP process can hold. A transient cannot do this (two processes can both read
+         * "not set"), so the claim is a single INSERT IGNORE on the unique option_name, the way WP_Upgrader does it.
+         * The row holds the expiry time; an expired row is taken over with one conditional UPDATE.
+         */
+        public function acquireLock($name, $ttl = self::LOCK_TTL)
+        {
+            global $wpdb;
+
+            $option = self::LOCK_OPTION_PREFIX . $name;
+            $now    = time();
+            $expiry = (string) ($now + $ttl);
+
+            $claimed = $wpdb->query($wpdb->prepare(
+                "INSERT IGNORE INTO `$wpdb->options` (`option_name`, `option_value`, `autoload`) VALUES (%s, %s, 'no')",
+                $option,
+                $expiry
+            ));
+
+            if ($claimed !== 1)
+            {
+                $claimed = $wpdb->query($wpdb->prepare(
+                    "UPDATE `$wpdb->options` SET `option_value` = %s WHERE `option_name` = %s AND `option_value` < %d",
+                    $expiry,
+                    $option,
+                    $now
+                ));
+            }
+
+            if ($claimed !== 1)
+            {
+                return false;
+            }
+
+            $this->heldLocks[$name] = $expiry;
+
+            return true;
+        }
+
+        // Releases only a lock this request still owns: after a takeover the stored expiry is someone else's
+        public function releaseLock($name)
+        {
+            global $wpdb;
+
+            if (isset($this->heldLocks[$name]) === false)
+            {
+                return;
+            }
+
+            $wpdb->query($wpdb->prepare(
+                "DELETE FROM `$wpdb->options` WHERE `option_name` = %s AND `option_value` = %s",
+                self::LOCK_OPTION_PREFIX . $name,
+                $this->heldLocks[$name]
+            ));
+
+            unset($this->heldLocks[$name]);
+        }
+
+        // A request that exits while holding a lock (see updateOrder) leaves its row behind; the webhook cron clears them
+        public static function deleteExpiredLocks()
+        {
+            global $wpdb;
+
+            $wpdb->query($wpdb->prepare(
+                "DELETE FROM `$wpdb->options` WHERE `option_name` LIKE %s AND `option_value` < %d",
+                $wpdb->esc_like(self::LOCK_OPTION_PREFIX) . '%',
+                time()
+            ));
+        }
+
+        // Order status straight from the database: this request's cached order may predate another run's update
+        public function isOrderPaidInDatabase($orderId)
+        {
+            global $wpdb;
+
+            if ($this->isHposEnabled)
+            {
+                $status = $wpdb->get_var($wpdb->prepare("SELECT status FROM {$wpdb->prefix}wc_orders WHERE id = %d", $orderId));
+            }
+            else
+            {
+                $status = $wpdb->get_var($wpdb->prepare("SELECT post_status FROM $wpdb->posts WHERE ID = %d", $orderId));
+            }
+
+            return in_array(preg_replace('/^wc-/', '', (string) $status), wc_get_is_paid_statuses(), true);
         }
 
         public function update1ccOrderWC(& $order, $wcOrderId, $razorpayPaymentId)
@@ -2432,9 +2616,6 @@ EOT;
 
             $logObj = array();
             rzpLogInfo("update1ccOrderWC wcOrderId: $wcOrderId, razorpayPaymentId: $razorpayPaymentId");
-
-            //To avoid the symultanious update from callback and webhook
-            set_transient('wc_order_under_process_'.$wcOrderId, true, 300);
 
             $api = $this->getRazorpayApiInstance();
             $sessionKey = $this->getOrderSessionKey($wcOrderId);
@@ -3712,6 +3893,8 @@ EOT;
 
         global $wpdb;
         rzpLogInfo("Running webhook cron.");
+
+        WC_Razorpay::deleteExpiredLocks();
 
         try
         {
