@@ -2511,6 +2511,9 @@ EOT;
                 {
                     $this->releaseLock($orderLock);
                 }
+
+                // Held until here so the coupon usage WooCommerce records on completion is visible to the next order
+                $this->releasePromotionLocks();
             }
         }
 
@@ -2634,6 +2637,23 @@ EOT;
             // PLUG-04: orders with a gift card re-check balances first. Anything below can throw (for example an email
             // that WordPress rejects), and updateOrder then completes the order without running promotions. On failure
             // the order is blocked and nothing below runs. Orders without a gift card continue unchanged.
+            if ($this->isGiftCardGuardEnabled())
+            {
+                // Two orders that use the same gift card or limited coupon are checked and debited one at a time
+                $this->claimPromotionLocks($razorpayData);
+
+                // A coupon that reached its usage limit while this shopper was paying is handled like a gift card
+                // that ran out: the order is blocked and refunded, not completed at the discounted amount
+                $couponFailure = $this->couponPromotionFailure($razorpayData, $order);
+
+                if ($couponFailure !== null)
+                {
+                    $this->blockGiftCardOrder($wcOrderId, $api->payment->fetch($razorpayPaymentId), $couponFailure);
+
+                    return false;
+                }
+            }
+
             if ($this->isGiftCardGuardEnabled() && $this->hasGiftCardPromotion($razorpayData))
             {
                 $this->giftCardCheckedOrderId = (int) $wcOrderId;
@@ -2887,6 +2907,12 @@ EOT;
             return $order && $order->get_meta(self::GIFTCARD_BLOCKED_META) !== '';
         }
 
+        // The same block flag is used for coupons; its value says which check failed
+        protected function isCouponBlock($order)
+        {
+            return strpos((string) $order->get_meta(self::GIFTCARD_BLOCKED_META), 'coupon ') === 0;
+        }
+
         protected function hasGiftCardPromotion($razorpayData)
         {
             foreach ($razorpayData['promotions'] ?? array() as $promotion)
@@ -2946,6 +2972,159 @@ EOT;
                 if (woo_wallet()->wallet->get_wallet_balance($order->get_user_id(), 'edit') < $walletPaise / 100)
                 {
                     return 'Terra Wallet balance cannot cover ' . ($walletPaise / 100);
+                }
+            }
+
+            return null;
+        }
+
+        const PROMOTION_LOCK_PREFIX = 'promo_';
+
+        // A dead request must not hold a coupon or card for long; a live one finishes well inside this
+        const PROMOTION_LOCK_TTL = 60;
+
+        // Seconds an order waits for another order that is using the same coupon or card
+        const PROMOTION_LOCK_WAIT = 10;
+
+        /**
+         * Lock names for the promotions that two orders must not use at the same moment: every gift card, and
+         * coupons with a usage limit. Unlimited coupons need no lock. Sorted, so two orders claim in one order.
+         */
+        protected function promotionLockNames($razorpayData)
+        {
+            $names = array();
+
+            foreach ($razorpayData['promotions'] ?? array() as $promotion)
+            {
+                $code = strtolower(trim((string) ($promotion['code'] ?? '')));
+                $type = $promotion['type'] ?? null;
+
+                if ($code === '' || $type === 'terra_wallet')
+                {
+                    continue;
+                }
+
+                if ($type === 'gift_card' || $this->limitedCoupon($code) !== null)
+                {
+                    // Hashed: codes are bearer values and option names are length-limited
+                    $names[] = self::PROMOTION_LOCK_PREFIX . md5(($type === 'gift_card' ? 'card|' : 'coupon|') . $code);
+                }
+            }
+
+            $names = array_unique($names);
+            sort($names);
+
+            return $names;
+        }
+
+        // Waits for another order to finish with the same code. On timeout the order goes on unprotected and
+        // relies on the re-checks: refusing a paid order because a lock was slow would be worse.
+        protected function claimPromotionLocks($razorpayData)
+        {
+            // Blocking an order ends the request with exit, which skips the finally in updateOrder. The next
+            // order with the same code must not wait for a lock nobody is using.
+            add_action('shutdown', array($this, 'releasePromotionLocks'));
+
+            $deadline = microtime(true) + self::PROMOTION_LOCK_WAIT;
+
+            foreach ($this->promotionLockNames($razorpayData) as $name)
+            {
+                while ($this->acquireLock($name, self::PROMOTION_LOCK_TTL) === false)
+                {
+                    if (microtime(true) >= $deadline)
+                    {
+                        rzpLogError("Promotion lock $name not released in time, continuing without it");
+
+                        break;
+                    }
+
+                    usleep(200000);
+                }
+            }
+        }
+
+        public function releasePromotionLocks()
+        {
+            foreach (array_keys($this->heldLocks) as $name)
+            {
+                if (strpos($name, self::PROMOTION_LOCK_PREFIX) === 0)
+                {
+                    $this->releaseLock($name);
+                }
+            }
+        }
+
+        // The WooCommerce coupon for a code when it has an overall or per-customer usage limit, else null.
+        // Read past the object cache: another order may have used the coupon since this request started.
+        protected function limitedCoupon($code)
+        {
+            $couponId = wc_get_coupon_id_by_code($code);
+
+            if (empty($couponId))
+            {
+                return null;
+            }
+
+            clean_post_cache($couponId);
+
+            $coupon = new WC_Coupon($couponId);
+
+            return ($coupon->get_usage_limit() > 0 || $coupon->get_usage_limit_per_user() > 0) ? $coupon : null;
+        }
+
+        /**
+         * Why a coupon promotion can no longer be honoured, or null. Only usage limits are checked: they are the
+         * rules another order can change between "applied in checkout" and "paid".
+         */
+        protected function couponPromotionFailure($razorpayData, $order)
+        {
+            // A coupon this order was already counted for is not a second use
+            $alreadyCounted = $order->get_data_store()->get_recorded_coupon_usage_counts($order)
+                ? array_map('strtolower', method_exists($order, 'get_coupon_codes') ? $order->get_coupon_codes() : $order->get_used_coupons())
+                : array();
+
+            $email  = strtolower((string) ($razorpayData['customer_details']['email'] ?? $order->get_billing_email()));
+            $user   = $email !== '' ? get_user_by('email', $email) : false;
+            $userId = $user ? (int) $user->ID : (int) $order->get_user_id();
+
+            foreach ($razorpayData['promotions'] ?? array() as $promotion)
+            {
+                $code = strtolower(trim((string) ($promotion['code'] ?? '')));
+
+                if ($code === '' || in_array($promotion['type'] ?? null, array('gift_card', 'terra_wallet'), true) || in_array($code, $alreadyCounted, true))
+                {
+                    continue;
+                }
+
+                $coupon = $this->limitedCoupon($code);
+
+                if ($coupon === null)
+                {
+                    continue;
+                }
+
+                if ($coupon->get_usage_limit() > 0 && $coupon->get_usage_count() >= $coupon->get_usage_limit())
+                {
+                    return "coupon $code has reached its usage limit";
+                }
+
+                if ($coupon->get_usage_limit_per_user() > 0)
+                {
+                    // WooCommerce records a use under the user id when it has one, else under the billing email
+                    $uses = 0;
+
+                    foreach ($coupon->get_used_by() as $usedBy)
+                    {
+                        if (($userId > 0 && (string) $usedBy === (string) $userId) || ($email !== '' && strtolower((string) $usedBy) === $email))
+                        {
+                            $uses++;
+                        }
+                    }
+
+                    if ($uses >= $coupon->get_usage_limit_per_user())
+                    {
+                        return "coupon $code has reached its usage limit for this customer";
+                    }
                 }
             }
 
@@ -3039,7 +3218,7 @@ EOT;
                     $refund = $payment->refund(array(
                         'amount' => $refundable,
                         'notes'  => array(
-                            'reason'              => 'Gift card balance insufficient',
+                            'reason'              => $this->isCouponBlock($order) ? 'Coupon usage limit reached' : 'Gift card balance insufficient',
                             'order_id'            => $orderId,
                             'refund_from_website' => true,
                             'source'              => 'woocommerce',
@@ -3096,7 +3275,7 @@ EOT;
             else
             {
                 $order->update_meta_data(self::GIFTCARD_BLOCKED_META, $failure);
-                $order->add_order_note("Gift card check after payment failed: $failure. Order blocked.");
+                $order->add_order_note((strpos($failure, 'coupon ') === 0 ? 'Coupon' : 'Gift card') . " check after payment failed: $failure. Order blocked.");
                 $order->save();
 
                 $this->settleBlockedGiftCardOrder($order, $payment);
@@ -3121,6 +3300,13 @@ EOT;
             $message = $order->has_status('cancelled')
                 ? 'Your gift card balance was insufficient, so your order could not be placed. Any amount charged will be refunded.'
                 : 'There is a problem with the gift card on your order. The store will contact you.';
+
+            if ($this->isCouponBlock($order))
+            {
+                $message = $order->has_status('cancelled')
+                    ? 'The coupon on your order is no longer available, so your order could not be placed. Any amount charged will be refunded.'
+                    : 'There is a problem with the coupon on your order. The store will contact you.';
+            }
 
             $this->add_notice($message, 'error');
             wp_redirect(wc_get_cart_url());
