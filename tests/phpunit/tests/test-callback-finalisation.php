@@ -4,7 +4,7 @@
  * The payment callback must not mark an order paid when:
  *  - the key secret or the order's stored Razorpay order id is empty (the signature is then forgeable),
  *  - the payment was refunded or failed after the signature was issued (a replayed callback),
- *  - another run is already finalising the same Magic Checkout order.
+ *  - another run is already finalising the same order (an atomic lock, released when the run ends).
  * verifyOrderAmount must not treat a failed Razorpay order fetch as a verified amount.
  */
 
@@ -43,6 +43,7 @@ class Test_Callback_Finalisation extends WP_UnitTestCase
     public function tearDown(): void
     {
         delete_option('woocommerce_razorpay_settings');
+        Rzp_Test_Razorpay_Transport::uninstall();
         $_POST = array();
         $_GET  = array();
         parent::tearDown();
@@ -77,6 +78,23 @@ class Test_Callback_Finalisation extends WP_UnitTestCase
     {
         update_option('woocommerce_razorpay_settings', array('enable_1cc' => 'yes'));
         update_post_meta($order->get_id(), 'is_magic_checkout_order', 'yes');
+    }
+
+    // Another PHP process finalising the order: a second gateway object owns the lock
+    private function lockHeldByAnotherRun($order)
+    {
+        $other = new WC_Razorpay(false);
+
+        $this->assertTrue($other->acquireLock('order_' . $order->get_id()));
+
+        return $other;
+    }
+
+    private function lockRow($name)
+    {
+        global $wpdb;
+
+        return $wpdb->get_var($wpdb->prepare("SELECT option_value FROM $wpdb->options WHERE option_name = %s", 'rzp_wc_lock_' . $name));
     }
 
     private function noteText($order)
@@ -323,14 +341,13 @@ class Test_Callback_Finalisation extends WP_UnitTestCase
         $this->assertStringNotContainsString('Razorpay payment successful', $this->noteText($fresh));
     }
 
-    // --------------------------------------------- updateOrder: Magic lock
+    // --------------------------------------------------- updateOrder: lock
 
     public function testUpdateOrderDoesNotCompleteMagicOrderAnotherRunIsProcessing()
     {
         $order = $this->pendingOrder();
         $this->enable1cc($order);
-
-        set_transient('wc_order_under_process_' . $order->get_id(), true, 300);
+        $this->lockHeldByAnotherRun($order);
 
         $this->instance->shouldReceive('update1ccOrderWC')->never();
 
@@ -357,23 +374,209 @@ class Test_Callback_Finalisation extends WP_UnitTestCase
         $this->assertTrue($fresh->is_paid());
     }
 
-    public function testUpdateOrderIgnoresLockForStandardOrder()
+    public function testUpdateOrderDoesNotCompleteStandardOrderAnotherRunIsProcessing()
     {
         $order = $this->pendingOrder();
+        $this->lockHeldByAnotherRun($order);
 
-        set_transient('wc_order_under_process_' . $order->get_id(), true, 300);
+        $result = $this->instance->updateOrder($order, true, '', 'pay_unit1', null, true);
+
+        $fresh = wc_get_order($order->get_id());
+        $this->assertFalse($result);
+        $this->assertFalse($fresh->is_paid());
+        $this->assertStringNotContainsString('Razorpay payment successful', $this->noteText($fresh));
+    }
+
+    public function testUpdateOrderReleasesTheLockWhenItFinishes()
+    {
+        $order = $this->pendingOrder();
 
         $this->instance->updateOrder($order, true, '', 'pay_unit1', null, true);
 
         $this->assertTrue(wc_get_order($order->get_id())->is_paid());
+        $this->assertNull($this->lockRow('order_' . $order->get_id()));
+    }
+
+    public function testUpdateOrderReleasesTheLockWhenAStepThrows()
+    {
+        $order = $this->pendingOrder();
+        $this->enable1cc($order);
+
+        $this->instance->shouldReceive('update1ccOrderWC')->once()->andThrow(new Exception('Razorpay is down'));
+
+        $this->instance->updateOrder($order, true, '', 'pay_unit1', null, true);
+
+        $this->assertNull($this->lockRow('order_' . $order->get_id()));
+    }
+
+    // The second run gets the lock after the first released it, and must not finalise the order again
+    public function testSecondRunAfterTheFirstFinishedDoesNotRepeatSideEffects()
+    {
+        $order = $this->pendingOrder();
+        $stale = wc_get_order($order->get_id());
+
+        $this->instance->updateOrder($order, true, '', 'pay_unit1', null, true);
+
+        // $stale still says "pending", as the object of a parallel request would
+        $result = $this->instance->updateOrder($stale, true, '', 'pay_unit1', null, true);
+
+        $this->assertNull($result);
+        $this->assertEquals(1, substr_count($this->noteText(wc_get_order($order->get_id())), 'Razorpay payment successful'));
+    }
+
+    // -------------------------------------------------------- lock primitive
+
+    public function testLockIsHeldByOneOwnerAtATime()
+    {
+        $first  = new WC_Razorpay(false);
+        $second = new WC_Razorpay(false);
+
+        $this->assertTrue($first->acquireLock('unit'));
+        $this->assertFalse($second->acquireLock('unit'));
+        $this->assertFalse($first->acquireLock('unit'));
+
+        $first->releaseLock('unit');
+
+        $this->assertTrue($second->acquireLock('unit'));
+    }
+
+    public function testReleaseByANonOwnerLeavesTheLock()
+    {
+        $first  = new WC_Razorpay(false);
+        $second = new WC_Razorpay(false);
+
+        $first->acquireLock('unit');
+        $second->releaseLock('unit');
+
+        $this->assertNotNull($this->lockRow('unit'));
+    }
+
+    public function testExpiredLockIsTakenOverAndTheOldOwnerCannotReleaseIt()
+    {
+        $dead = new WC_Razorpay(false);
+        $live = new WC_Razorpay(false);
+
+        // A lock whose owner died: its expiry is already in the past
+        $dead->acquireLock('unit', -1);
+
+        $this->assertTrue($live->acquireLock('unit'));
+
+        $dead->releaseLock('unit');
+
+        $this->assertNotNull($this->lockRow('unit'));
+        $this->assertFalse($dead->acquireLock('unit'));
+    }
+
+    public function testExpiredLocksAreClearedAndLiveOnesKept()
+    {
+        $dead = new WC_Razorpay(false);
+        $live = new WC_Razorpay(false);
+
+        $dead->acquireLock('unit_dead', -1);
+        $live->acquireLock('unit_live');
+
+        WC_Razorpay::deleteExpiredLocks();
+
+        $this->assertNull($this->lockRow('unit_dead'));
+        $this->assertNotNull($this->lockRow('unit_live'));
+    }
+
+    // ------------------------------------------------------------ prepay COD
+
+    private function prepayRequest($order, $secret = self::KEY_SECRET)
+    {
+        $request = new WP_REST_Request('POST', '/1cc/v1/cod/order/prepay');
+        $request->set_param('woocommerce_order_id', $order->get_id());
+        $request->set_param('razorpay_payment_id', 'pay_unit1');
+        $request->set_param('razorpay_order_id', 'order_unit1');
+        $request->set_param('razorpay_signature', $this->signature('order_unit1', 'pay_unit1', $secret));
+        $request->set_param('razorpay_offer', 0);
+
+        return $request;
+    }
+
+    private function onHoldCodOrder($keySecret = self::KEY_SECRET)
+    {
+        update_option('woocommerce_razorpay_settings', array('key_id' => self::KEY_ID, 'key_secret' => $keySecret));
+
+        $order = $this->pendingOrder();
+        $order->set_payment_method('cod');
+        $order->update_status('on-hold');
+
+        return $order;
+    }
+
+    public function testPrepayCodRejectsForgedSignatureOnBlankSecretStore()
+    {
+        $order = $this->onHoldCodOrder('');
+
+        $response = prepayCODOrder($this->prepayRequest($order, ''));
+
+        $this->assertEquals(400, $response->get_status());
+        $this->assertEquals('woocommerce_order_payment_signature_verfication_failed', $response->get_data()['code']);
+        $this->assertEquals('on-hold', wc_get_order($order->get_id())->get_status());
+    }
+
+    public function testPrepayCodRejectsReplayAfterThePaymentWasRefunded()
+    {
+        $order = $this->onHoldCodOrder();
+        Rzp_Test_Razorpay_Transport::install(array('status' => 'refunded'));
+
+        $response = prepayCODOrder($this->prepayRequest($order));
+
+        $this->assertEquals(400, $response->get_status());
+        $this->assertEquals('razorpay_payment_refunded_or_failed', $response->get_data()['code']);
+        $this->assertStringContainsString('/v1/payments/pay_unit1', Rzp_Test_Razorpay_Transport::$urls[0]);
+        $this->assertEquals('on-hold', wc_get_order($order->get_id())->get_status());
+    }
+
+    public function testPrepayCodCompletesAGenuineCapturedPaymentAndReleasesTheLock()
+    {
+        $order = $this->onHoldCodOrder();
+        Rzp_Test_Razorpay_Transport::install(array('status' => 'captured'));
+
+        $response = prepayCODOrder($this->prepayRequest($order));
+
+        $fresh = wc_get_order($order->get_id());
+        $this->assertEquals(200, $response->get_status());
+        $this->assertEquals('processing', $fresh->get_status());
+        $this->assertEquals('pay_unit1', $fresh->get_transaction_id());
+        $this->assertNull($this->lockRow('order_' . $order->get_id()));
+    }
+
+    public function testPrepayCodLeavesOrderAloneWhileAnotherRunHoldsIt()
+    {
+        $order = $this->onHoldCodOrder();
+        $this->lockHeldByAnotherRun($order);
+        Rzp_Test_Razorpay_Transport::install(array('status' => 'captured'));
+
+        $response = prepayCODOrder($this->prepayRequest($order));
+
+        $this->assertEquals(409, $response->get_status());
+        $this->assertEquals('woocommerce_order_under_process', $response->get_data()['code']);
+        $this->assertEquals('on-hold', wc_get_order($order->get_id())->get_status());
+    }
+
+    // ------------------------------------------------- gateway availability
+
+    public function testGatewayIsNotOfferedWithoutBothKeys()
+    {
+        $this->instance->enabled = 'yes';
+
+        $this->assertTrue($this->instance->is_available());
+
+        $this->settings['key_secret'] = '';
+        $this->assertFalse($this->instance->is_available());
+
+        $this->settings = array('key_id' => '', 'key_secret' => self::KEY_SECRET);
+        $this->assertFalse($this->instance->is_available());
     }
 
     public function testUpdateOrderStillMarksLockedMagicOrderFailedOnFailure()
     {
         $order = $this->pendingOrder();
         $this->enable1cc($order);
-
-        set_transient('wc_order_under_process_' . $order->get_id(), true, 300);
+        $this->lockHeldByAnotherRun($order);
 
         $this->instance->updateOrder($order, false, 'The payment has failed.', 'pay_unit1', null, true);
 
@@ -469,5 +672,56 @@ class Test_Callback_Finalisation extends WP_UnitTestCase
         $this->instance->shouldReceive('getRazorpayApiInstance')->andReturn($api);
 
         $this->assertFalse($this->callProtected('verifyOrderAmount', array('order_unit1', $order->get_id())));
+    }
+}
+
+/**
+ * Answers the Razorpay SDK's HTTP calls without a network. The SDK calls Requests::request() itself, so the
+ * pre_http_request filter never sees it; this replaces the transport Requests picks instead.
+ */
+class Rzp_Test_Razorpay_Transport implements WpOrg\Requests\Transport
+{
+    public static $urls = array();
+
+    private static $body = array();
+
+    public static function install(array $body)
+    {
+        self::$urls = array();
+        self::$body = $body;
+        self::transports(array(self::class));
+    }
+
+    public static function uninstall()
+    {
+        self::transports(array());
+    }
+
+    // Requests caches the transport it picked, so both lists are reset
+    private static function transports(array $transports)
+    {
+        foreach (array('transports' => $transports, 'transport' => array()) as $name => $value)
+        {
+            $property = new ReflectionProperty('WpOrg\Requests\Requests', $name);
+            $property->setAccessible(true);
+            $property->setValue(null, $value);
+        }
+    }
+
+    public function request($url, $headers = array(), $data = array(), $options = array())
+    {
+        self::$urls[] = $url;
+
+        return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n" . json_encode(self::$body);
+    }
+
+    public function request_multiple($requests, $options)
+    {
+        return array();
+    }
+
+    public static function test($capabilities = array())
+    {
+        return true;
     }
 }

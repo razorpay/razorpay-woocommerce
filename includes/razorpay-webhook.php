@@ -392,7 +392,7 @@ class RZP_Webhook
 
         if ($finalised === false)
         {
-            // Another run holds this Magic Checkout order. Throwing keeps the queue row open, so the cron
+            // Another run holds this order. Throwing keeps the queue row open, so the cron
             // retries on its next run instead of marking an order processed that it did not finalise.
             throw new Exception("Woocommerce orderId: $orderId is under process by another run");
         }
@@ -461,8 +461,14 @@ class RZP_Webhook
         if ($payment['status'] === 'pending' && $data['payload']['payment']['entity']['method'] == 'cod' && !empty($razorpayPaymentId)) {
             $success = true;
 
-            $this->razorpay->updateOrder($order, $success, $errorMessage, $razorpayPaymentId, null, true);
-            rzpLogInfo("Woocommerce orderId: $orderId webhook process finished the update order function for COD");
+            if ($this->razorpay->updateOrder($order, $success, $errorMessage, $razorpayPaymentId, null, true) === false)
+            {
+                $this->askForRedelivery($orderId);
+            }
+            else
+            {
+                rzpLogInfo("Woocommerce orderId: $orderId webhook process finished the update order function for COD");
+            }
         }
 
         // Graceful exit since payment is now processed.
@@ -556,10 +562,26 @@ class RZP_Webhook
             }
         }
 
-        $this->razorpay->updateOrder($order, $success, $errorMessage, $razorpayPaymentId, $virtualAccountId, true);
+        if ($this->razorpay->updateOrder($order, $success, $errorMessage, $razorpayPaymentId, $virtualAccountId, true) === false)
+        {
+            $this->askForRedelivery($orderId);
+        }
 
         // Graceful exit since payment is now processed.
         exit;
+    }
+
+    /**
+     * Another run holds the order, and this event is not queued for the cron. A non-2xx answer makes Razorpay
+     * deliver the webhook again, so the order is still completed if the run that holds it died. Only sets the
+     * response status: the caller ends the request.
+     */
+    protected function askForRedelivery($orderId)
+    {
+        rzpLogInfo("Woocommerce orderId: $orderId is under process by another run, asking Razorpay to redeliver the webhook");
+
+        status_header(503);
+        header('Retry-After: 60');
     }
 
     protected function getPaymentEntity($razorpayPaymentId, $data)
