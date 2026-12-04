@@ -3,7 +3,7 @@ Contributors: razorpay
 Tags: razorpay, payments, india, woocommerce, curlec, malaysia, ecommerce, international, cross border
 Requires at least: 3.9.2
 Tested up to: 7.1.0
-Stable tag: 4.8.10
+Stable tag: 4.8.11
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
@@ -68,6 +68,9 @@ Razorpay is available for Store Owners and Merchants in
 * Switches from WooCommerce side currency conversion to Razorpay's native multi currency support.
 
 == Changelog ==
+
+= 4.8.11 =
+* Security: sanitize custom field and variation data on the 1cc create-cart route (CVE-2026-130016).
 
 = 4.8.10 =
 * Fixed gift card double spend in Magic Checkout: gift card balances are re-checked after payment, and an order whose gift card no longer covers the applied amount is refunded and cancelled instead of completed. Controlled by the new "Gift card balance check" setting (on by default).
