@@ -87,20 +87,30 @@ function createCartData(WP_REST_Request $request)
 
             if (empty($params['variations']) === false) {
                 $variationsArr = json_decode($params['variations'], true);
+                $variationsKey = $variationsVal = [];
 
-                foreach ($variationsArr as $key => $value) {
-                    $varKey          = explode('_', $key);
-                    $variationsKey[] = ucwords(end($varKey));
-                    $variationsVal[] = ucwords($value);
+                foreach ((array) $variationsArr as $key => $value) {
+                    if (!is_scalar($value)) {
+                        continue;
+                    }
+                    $varKey          = explode('_', (string) $key);
+                    $variationsKey[] = sanitize_text_field(ucwords(end($varKey)));
+                    $variationsVal[] = sanitize_text_field(ucwords((string) $value));
                 }
 
                 $variations = array_combine($variationsKey, $variationsVal);
             }
 
             //To add custom fields to buy now orders
-            if (empty($params['fieldObj']) === false) {
+            // Keys are product-page field labels (user input): sanitize both, or the stored order meta is XSS (CVE-2026-130016).
+            if (empty($params['fieldObj']) === false && is_array($params['fieldObj'])) {
                 foreach ($params['fieldObj'] as $key => $value) {
-                    if (!empty($value)) {
+                    if (!is_scalar($value)) {
+                        continue;
+                    }
+                    $key   = sanitize_text_field((string) $key);
+                    $value = sanitize_text_field((string) $value);
+                    if ($key !== '' && $value !== '') {
                         $variations[$key] = $value;
                     }
                 }
