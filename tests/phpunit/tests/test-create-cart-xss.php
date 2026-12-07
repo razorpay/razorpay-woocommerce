@@ -41,6 +41,8 @@ class Test_Create_Cart_Xss extends WP_UnitTestCase
         $this->assertSame('hello', $variation['Gift Message']);
         $this->assertSame('x', $variation['rzp_h1']);
         $this->assertArrayNotHasKey('nested', $variation);
+        $this->assertNotContains('dropped-key', $variation);
+        $this->assertSame(['Gift Message', 'rzp_h1'], array_keys($variation));
         foreach ($variation as $key => $value) {
             $this->assertStringNotContainsString('<', $key);
             $this->assertStringNotContainsString('<', (string) $value);
