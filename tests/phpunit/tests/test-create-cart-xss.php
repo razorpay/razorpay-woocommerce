@@ -10,7 +10,10 @@ class Test_Create_Cart_Xss extends WP_UnitTestCase
 {
     private function createCart(array $extra)
     {
-        $product = WC_Helper_Product::create_simple_product();
+        $product = new WC_Product_Simple();
+        $product->set_name('Test Saree');
+        $product->set_regular_price('1000');
+        $product->save();
 
         $request = new WP_REST_Request('POST', '/1cc/v1/cart/create-cart');
         $request->set_body_params(array_merge([
@@ -30,11 +33,13 @@ class Test_Create_Cart_Xss extends WP_UnitTestCase
 
         $variation = $this->createCart(['fieldObj' => [
             'Gift Message'                 => 'hello',
-            '<img src=x onerror=alert(1)>' => $payload,
+            'rzp_h1'                       => $payload,
+            '<img src=x onerror=alert(1)>' => 'dropped-key',
             'nested'                       => ['a' => 'b'],
         ]]);
 
         $this->assertSame('hello', $variation['Gift Message']);
+        $this->assertSame('x', $variation['rzp_h1']);
         $this->assertArrayNotHasKey('nested', $variation);
         foreach ($variation as $key => $value) {
             $this->assertStringNotContainsString('<', $key);
