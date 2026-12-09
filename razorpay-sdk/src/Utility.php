@@ -52,6 +52,12 @@ class Utility
 
     public function verifySignature($payload, $actualSignature, $secret)
     {
+        if (empty($secret) === true)
+        {
+            throw new Errors\SignatureVerificationError(
+                'Verification secret is not configured');
+        }
+
         $expectedSignature = hash_hmac(self::SHA256, $payload, $secret);
 
         // Use lang's built-in hash_equals if exists to mitigate timing attacks
