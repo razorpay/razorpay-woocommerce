@@ -52,6 +52,16 @@ class Utility
 
     public function verifySignature($payload, $actualSignature, $secret)
     {
+        // Fail closed: never verify against an empty secret. hash_hmac() would
+        // otherwise produce a valid, attacker-reproducible digest for an empty
+        // key, allowing signature verification to be bypassed when the secret
+        // is not configured.
+        if (empty($secret) === true)
+        {
+            throw new Errors\SignatureVerificationError(
+                'Verification secret is not configured');
+        }
+
         $expectedSignature = hash_hmac(self::SHA256, $payload, $secret);
 
         // Use lang's built-in hash_equals if exists to mitigate timing attacks
