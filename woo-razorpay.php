@@ -2791,15 +2791,35 @@ EOT;
             if ($this->isGiftCardGuardEnabled())
             {
                 // Two orders that use the same gift card or limited coupon are checked and debited one at a time
-                $this->claimPromotionLocks($razorpayData);
+                $this->claimPromotionLocks($razorpayData, $order);
 
                 // A coupon that reached its usage limit while this shopper was paying is handled like a gift card
                 // that ran out: the order is blocked and refunded, not completed at the discounted amount
-                $couponFailure = $this->couponPromotionFailure($razorpayData, $order);
+                try
+                {
+                    $couponFailure = $this->couponPromotionFailure($razorpayData, $order);
+                }
+                catch (Throwable $e)
+                {
+                    // Fail closed: a coupon that could not be checked is not honoured
+                    $couponFailure = 'coupon check error: ' . $e->getMessage();
+                }
 
                 if ($couponFailure !== null)
                 {
-                    $this->blockGiftCardOrder($wcOrderId, $api->payment->fetch($razorpayPaymentId), $couponFailure);
+                    // If the payment cannot be fetched (Razorpay 5xx/timeout) the order is still blocked, then
+                    // flagged for a manual refund. Throwing here would let a coupon-only order be completed.
+                    try
+                    {
+                        $payment = $api->payment->fetch($razorpayPaymentId);
+                    }
+                    catch (Throwable $e)
+                    {
+                        rzpLogError("Payment $razorpayPaymentId fetch failed while blocking orderId: $wcOrderId: " . $e->getMessage());
+                        $payment = null;
+                    }
+
+                    $this->blockGiftCardOrder($wcOrderId, $payment, $couponFailure, $razorpayPaymentId);
 
                     return false;
                 }
@@ -3141,7 +3161,7 @@ EOT;
          * Lock names for the promotions that two orders must not use at the same moment: every gift card, and
          * coupons with a usage limit. Unlimited coupons need no lock. Sorted, so two orders claim in one order.
          */
-        protected function promotionLockNames($razorpayData)
+        protected function promotionLockNames($razorpayData, $order = null)
         {
             $names = array();
 
@@ -3155,10 +3175,32 @@ EOT;
                     continue;
                 }
 
-                if ($type === 'gift_card' || $this->limitedCoupon($code) !== null)
+                // Hashed: codes are bearer values and option names are length-limited
+                if ($type === 'gift_card')
                 {
-                    // Hashed: codes are bearer values and option names are length-limited
-                    $names[] = self::PROMOTION_LOCK_PREFIX . md5(($type === 'gift_card' ? 'card|' : 'coupon|') . $code);
+                    $names[] = self::PROMOTION_LOCK_PREFIX . md5('card|' . $code);
+
+                    continue;
+                }
+
+                $coupon = $this->limitedCoupon($code);
+
+                if ($coupon === null)
+                {
+                    continue;
+                }
+
+                // An overall limit is shared by every shopper: one lock per code. A per-customer limit only concerns
+                // one shopper: lock per code and customer, so unrelated shoppers do not queue behind each other.
+                if ($coupon->get_usage_limit() > 0)
+                {
+                    $names[] = self::PROMOTION_LOCK_PREFIX . md5('coupon|' . $code);
+                }
+                else
+                {
+                    list($email, $userId) = $this->couponCustomer($razorpayData, $order);
+
+                    $names[] = self::PROMOTION_LOCK_PREFIX . md5('coupon|' . $code . '|' . ($userId > 0 ? 'user:' . $userId : 'email:' . $email));
                 }
             }
 
@@ -3170,7 +3212,7 @@ EOT;
 
         // Waits for another order to finish with the same code. On timeout the order goes on unprotected and
         // relies on the re-checks: refusing a paid order because a lock was slow would be worse.
-        protected function claimPromotionLocks($razorpayData)
+        protected function claimPromotionLocks($razorpayData, $order = null)
         {
             // Blocking an order ends the request with exit, which skips the finally in updateOrder. The next
             // order with the same code must not wait for a lock nobody is using.
@@ -3178,7 +3220,7 @@ EOT;
 
             $deadline = microtime(true) + self::PROMOTION_LOCK_WAIT;
 
-            foreach ($this->promotionLockNames($razorpayData) as $name)
+            foreach ($this->promotionLockNames($razorpayData, $order) as $name)
             {
                 while ($this->acquireLock($name, self::PROMOTION_LOCK_TTL) === false)
                 {
@@ -3223,6 +3265,16 @@ EOT;
             return ($coupon->get_usage_limit() > 0 || $coupon->get_usage_limit_per_user() > 0) ? $coupon : null;
         }
 
+        // Lowercase email and user id the coupon's per-customer limit is counted against
+        protected function couponCustomer($razorpayData, $order)
+        {
+            $email  = strtolower((string) ($razorpayData['customer_details']['email'] ?? ($order ? $order->get_billing_email() : '')));
+            $user   = $email !== '' ? get_user_by('email', $email) : false;
+            $userId = $user ? (int) $user->ID : ($order ? (int) $order->get_user_id() : 0);
+
+            return array($email, $userId);
+        }
+
         /**
          * Why a coupon promotion can no longer be honoured, or null. Only usage limits are checked: they are the
          * rules another order can change between "applied in checkout" and "paid".
@@ -3234,9 +3286,7 @@ EOT;
                 ? array_map('strtolower', method_exists($order, 'get_coupon_codes') ? $order->get_coupon_codes() : $order->get_used_coupons())
                 : array();
 
-            $email  = strtolower((string) ($razorpayData['customer_details']['email'] ?? $order->get_billing_email()));
-            $user   = $email !== '' ? get_user_by('email', $email) : false;
-            $userId = $user ? (int) $user->ID : (int) $order->get_user_id();
+            list($email, $userId) = $this->couponCustomer($razorpayData, $order);
 
             foreach ($razorpayData['promotions'] ?? array() as $promotion)
             {
@@ -3403,10 +3453,10 @@ EOT;
          * Stop a gift card order that failed the re-check. The flag is written first, so nothing can complete
          * the order even if a later step dies. Browser callback: notice + cart redirect + exit; otherwise returns.
          */
-        protected function blockGiftCardOrder($orderId, $payment, $failure)
+        protected function blockGiftCardOrder($orderId, $payment, $failure, $paymentId = null)
         {
             $order     = wc_get_order($orderId);
-            $paymentId = $payment['id'];
+            $paymentId = $payment === null ? $paymentId : $payment['id'];
 
             if ($this->isGiftCardOrderBlocked($order))
             {
@@ -3429,7 +3479,16 @@ EOT;
                 $order->add_order_note((strpos($failure, 'coupon ') === 0 ? 'Coupon' : 'Gift card') . " check after payment failed: $failure. Order blocked.");
                 $order->save();
 
-                $this->settleBlockedGiftCardOrder($order, $payment);
+                if ($payment === null)
+                {
+                    // Payment details unavailable: nothing can be refunded here, so hold the order for the merchant
+                    $order->add_order_note("Payment $paymentId could not be fetched from Razorpay, so it was not refunded. Refund it from the Razorpay Dashboard.");
+                    $order->update_status('on-hold');
+                }
+                else
+                {
+                    $this->settleBlockedGiftCardOrder($order, $payment);
+                }
 
                 rzpLogInfo("Gift card order blocked, orderId: $orderId, payment: $paymentId, reason: $failure");
             }

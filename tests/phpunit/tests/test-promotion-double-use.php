@@ -131,9 +131,9 @@ class Test_Promotion_Double_Use extends WP_UnitTestCase
         return $this->callProtected('couponPromotionFailure', array($this->orderData($promotions, $email), $order ?? $this->pendingOrder()));
     }
 
-    private function lockNames(array $promotions)
+    private function lockNames(array $promotions, $email = 'buyer@wp.test')
     {
-        return $this->callProtected('promotionLockNames', array($this->orderData($promotions)));
+        return $this->callProtected('promotionLockNames', array($this->orderData($promotions, $email)));
     }
 
     private function lockRow($name)
@@ -148,7 +148,7 @@ class Test_Promotion_Double_Use extends WP_UnitTestCase
         return implode(' ', wp_list_pluck(wc_get_order_notes(array('order_id' => $order->get_id())), 'content'));
     }
 
-    private function stubApi(array $promotions, $payment)
+    private function stubApi(array $promotions, $payment, $paymentFetchThrows = false)
     {
         $orderData = $this->orderData($promotions);
 
@@ -167,17 +167,25 @@ class Test_Promotion_Double_Use extends WP_UnitTestCase
                 return $this->data;
             }
         };
-        $api->payment = new class($payment)
+        $api->payment = new class($payment, $paymentFetchThrows)
         {
             private $payment;
 
-            public function __construct($payment)
+            private $throws;
+
+            public function __construct($payment, $throws)
             {
                 $this->payment = $payment;
+                $this->throws  = $throws;
             }
 
             public function fetch($id)
             {
+                if ($this->throws)
+                {
+                    throw new Exception('Razorpay 503');
+                }
+
                 return $this->payment;
             }
         };
@@ -272,6 +280,23 @@ class Test_Promotion_Double_Use extends WP_UnitTestCase
         $this->assertCount(1, $this->lockNames(array($this->promotion('once'))));
         $this->assertCount(1, $this->lockNames(array($this->promotion('firstorder'))));
         $this->assertCount(1, $this->lockNames(array($this->promotion('GC1', 'gift_card'))));
+    }
+
+    // A per-customer-only coupon must not make unrelated shoppers queue behind one lock
+    public function testPerCustomerCouponLocksPerCustomerNotPerCode()
+    {
+        $this->coupon('firstorder', 0, 0, 1);
+        $this->coupon('once', 1);
+
+        $a  = $this->lockNames(array($this->promotion('firstorder')), 'a@wp.test');
+        $a2 = $this->lockNames(array($this->promotion('FIRSTORDER')), 'A@wp.test');
+        $b  = $this->lockNames(array($this->promotion('firstorder')), 'b@wp.test');
+
+        $this->assertSame($a, $a2);
+        $this->assertNotSame($a, $b);
+
+        // An overall limit is shared by everyone, so the customer does not matter
+        $this->assertSame($this->lockNames(array($this->promotion('once')), 'a@wp.test'), $this->lockNames(array($this->promotion('once')), 'b@wp.test'));
     }
 
     public function testSameCodeInAnyCaseOrOrderGivesTheSameLocks()
@@ -377,6 +402,46 @@ class Test_Promotion_Double_Use extends WP_UnitTestCase
         $this->assertEquals('cancelled', $fresh->get_status());
         $this->assertCount(1, $payment->refunds);
         $this->assertStringNotContainsString('Razorpay payment successful', $this->noteText($fresh));
+    }
+
+    // Payment fetch failing (Razorpay 5xx) must not let a coupon-only order fall through to payment_complete
+    public function testCouponOrderIsBlockedEvenWhenThePaymentFetchThrows()
+    {
+        $this->coupon('once', 1, 1);
+
+        $order = $this->pendingOrder();
+        $this->stubApi(array($this->promotion('once')), null, true);
+
+        update_option('woocommerce_razorpay_settings', array('enable_1cc' => 'yes'));
+        $order->update_meta_data('is_magic_checkout_order', 'yes');
+        $order->save();
+
+        $this->instance->updateOrder($order, true, '', 'pay_X', null, true);
+
+        $fresh = wc_get_order($order->get_id());
+        $this->assertTrue($this->instance->isGiftCardOrderBlocked($fresh));
+        $this->assertFalse($fresh->is_paid());
+        $this->assertEquals('on-hold', $fresh->get_status());
+        $this->assertStringContainsString('could not be fetched', $this->noteText($fresh));
+        $this->assertStringNotContainsString('Razorpay payment successful', $this->noteText($fresh));
+    }
+
+    // Removing the coupon line from a Magic Checkout draft must not give back a use the draft never took
+    public function testDraftCouponCleanupKeepsTheUsageCount()
+    {
+        $coupon = $this->coupon('once', 1, 1);
+
+        $order = wc_create_order(array('status' => 'checkout-draft'));
+        $item  = new WC_Order_Item_Coupon();
+        $item->set_code('once');
+        $order->add_item($item);
+        $order->save();
+
+        removeCouponLinesKeepingUsageCount($order);
+        $order->calculate_totals();
+
+        $this->assertCount(0, $order->get_items('coupon'));
+        $this->assertSame(1, (new WC_Coupon($coupon->get_id()))->get_usage_count());
     }
 
     public function testCouponWithUsesLeftIsNotBlocked()

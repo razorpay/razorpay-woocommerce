@@ -6,6 +6,18 @@
  */
 use Automattic\WooCommerce\Utilities\OrderUtil;
 
+/**
+ * Removes the coupon lines from a draft order. WC_Abstract_Order::remove_coupon() also decreases the coupon's usage
+ * count, but a draft was never counted, so that would give back a use that another shopper's completed order took.
+ * Totals are recalculated by the caller's calculate_totals().
+ */
+function removeCouponLinesKeepingUsageCount($order)
+{
+    foreach (array_keys($order->get_items('coupon')) as $itemId) {
+        $order->remove_item($itemId);
+    }
+}
+
 function createWcOrder(WP_REST_Request $request)
 {
     try
@@ -170,9 +182,7 @@ function createWcOrder(WP_REST_Request $request)
             // To remove coupon added on order.
             $coupons = $order->get_coupon_codes();
             if (!empty($coupons)) {
-                foreach ($coupons as $coupon) {
-                    $order->remove_coupon($coupon);
-                }
+                removeCouponLinesKeepingUsageCount($order);
                 $couponCode = $coupons[0];
             }
 
