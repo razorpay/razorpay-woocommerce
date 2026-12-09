@@ -78,9 +78,20 @@ class Test_Class_Fuctions extends WP_UnitTestCase
     {
         $this->expectNotToPerformAssertions();
 
+        // Verify against a configured (non-empty) secret: a correctly signed
+        // payment must pass. The order_id attribute resolves to '' because the
+        // fake order has no stored Razorpay order id, so the signed payload is
+        // '|' . razorpay_payment_id.
+        $secret = 'test_key_secret';
+
+        $this->instance->shouldReceive('getRazorpayApiInstance')->andReturnUsing(
+            function () use ($secret) {
+                return new \Razorpay\Api\Api('key_id', $secret);
+            });
+
         $_POST['razorpay_payment_id'] = 'razorpay_payment_id';
-        $_POST['razorpay_signature'] = '9b942da85dde97f283166465cc056a20c980388fd9099c8159091ab5bffa22a1';
-        $_POST['razorpay_order_id'] = 'razorpay_order_id';
+        $_POST['razorpay_signature']  = hash_hmac('sha256', '|razorpay_payment_id', $secret);
+        $_POST['razorpay_order_id']   = 'razorpay_order_id';
 
         $this->instance->verifySignature('orderId');
     }
@@ -89,11 +100,33 @@ class Test_Class_Fuctions extends WP_UnitTestCase
     {
         $this->expectException(SignatureVerificationError::class);
 
+        // Configured secret, but the signature does not match -> rejected.
+        $this->instance->shouldReceive('getRazorpayApiInstance')->andReturnUsing(
+            function () {
+                return new \Razorpay\Api\Api('key_id', 'test_key_secret');
+            });
+
         $_POST['razorpay_payment_id'] = 'razorpay_payment_id';
-        $_POST['razorpay_signature'] = 'razorpay_signature';
-        $_POST['razorpay_order_id'] = 'razorpay_order_id';
+        $_POST['razorpay_signature']  = 'razorpay_signature';
+        $_POST['razorpay_order_id']   = 'razorpay_order_id';
 
         $this->instance->verifySignature('orderId');
+    }
+
+    public function testVerifySignatureFailsClosedOnEmptySecret()
+    {
+        // Security regression guard: with an empty secret, hash_hmac() would
+        // otherwise produce an attacker-reproducible digest, letting a forged
+        // signature verify. verifySignature must fail closed before computing
+        // the HMAC. The forged signature below is exactly what an attacker
+        // computes for an empty key, and it must NOT be accepted.
+        $this->expectException(SignatureVerificationError::class);
+
+        $payload         = '|razorpay_payment_id';
+        $forgedSignature = hash_hmac('sha256', $payload, '');
+
+        $utility = new \Razorpay\Api\Utility();
+        $utility->verifySignature($payload, $forgedSignature, '');
     }
 
     public function testReceiptPage()
