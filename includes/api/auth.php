@@ -24,7 +24,7 @@ function rzp1ccCheckRestNonce($request)
 {
     $nonce = ($request instanceof WP_REST_Request) ? $request->get_header('X-WP-Nonce') : '';
 
-    if (empty($nonce) || wp_verify_nonce($nonce, 'wp_rest') === false)
+    if (wp_verify_nonce($nonce, 'wp_rest') === false)
     {
         rzpLogError('1cc_nonce_auth_failed');
         return new WP_Error('rest_forbidden', __('Authentication failed'), array('status' => 403));
