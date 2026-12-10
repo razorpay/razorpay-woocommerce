@@ -35,6 +35,11 @@ class RZP_Webhook
     const SUBSCRIPTION_RESUMED     = 'subscription.resumed';
     const SUBSCRIPTION_CHARGED     = 'subscription.charged';
 
+    /**
+     * Meta key on a WC_Order_Refund naming the Razorpay refund it was created from
+     */
+    const RZP_REFUND_ID_META       = '_rzp_refund_id';
+
     protected $eventsArray = [
         self::PAYMENT_AUTHORIZED,
         self::VIRTUAL_ACCOUNT_CREDITED,
@@ -344,6 +349,13 @@ class RZP_Webhook
 
         $amount = $this->getOrderAmountAsInteger($order);
 
+        if ($this->isPaidAmountSufficient($payment, $order, $amount) === false)
+        {
+            rzpLogError("Woocommerce orderId: $orderId webhook ignored, payment $razorpayPaymentId does not cover the order total");
+
+            return;
+        }
+
         $success      = false;
         $errorMessage = 'The payment has failed.';
 
@@ -523,6 +535,18 @@ class RZP_Webhook
             return;
         }
 
+        // This handler also finds the order through the buyer-settable notes. A virtual account
+        // payment does not always carry an order_id, so a payment without one is still accepted
+        // (the amount paid must equal the order total below); one that names a different Razorpay
+        // order is not this order's payment and is ignored.
+        if (empty($payment['order_id']) === false and
+            $this->isPaymentForOrder($payment, $order) === false)
+        {
+            rzpLogError("Woocommerce orderId: $orderId virtual account credited webhook ignored, payment $razorpayPaymentId is not for this order");
+
+            return;
+        }
+
         $amount = $this->getOrderAmountAsInteger($order);
 
         $success      = false;
@@ -605,6 +629,64 @@ class RZP_Webhook
         $storedRazorpayOrderId = $order->get_meta($sessionKey);
 
         return (empty($storedRazorpayOrderId) === false and $storedRazorpayOrderId === $paymentOrderId);
+    }
+
+    /**
+     * True when the payment covers the order total, so an order is never completed for less than
+     * it is worth.
+     *
+     * Magic Checkout orders are exempt: their WooCommerce total is written from the Razorpay order
+     * (shipping, COD fee, promotions) by update1ccOrderWC() while the order is being finalised, so
+     * at this point the stored total is not yet the amount the shopper agreed to pay and comparing
+     * the two would reject genuine payments. Those orders are bound to their own Razorpay order by
+     * isPaymentForOrder() instead.
+     *
+     * A payment that does not report an amount is accepted, so a missing field cannot strand an order.
+     *
+     * @param array|ArrayAccess $payment
+     * @param WC_Order          $order
+     * @param int               $orderAmount Order total in the smallest currency unit
+     * @return bool
+     */
+    protected function isPaidAmountSufficient($payment, $order, $orderAmount)
+    {
+        if ($order->get_meta('is_magic_checkout_order') === 'yes')
+        {
+            return true;
+        }
+
+        if (isset($payment['amount']) === false or is_numeric($payment['amount']) === false)
+        {
+            return true;
+        }
+
+        return ((int) $payment['amount'] >= (int) $orderAmount);
+    }
+
+    /**
+     * True when a refund for this Razorpay refund id is already recorded on the order, so a
+     * redelivered refund.created does not add a second entry for one Razorpay refund.
+     *
+     * @param WC_Order $order
+     * @param string   $razorpayRefundId
+     * @return bool
+     */
+    protected function isRefundAlreadyRecorded($order, $razorpayRefundId)
+    {
+        if (empty($razorpayRefundId) === true)
+        {
+            return false;
+        }
+
+        foreach ($order->get_refunds() as $refund)
+        {
+            if ($refund->get_meta(self::RZP_REFUND_ID_META) === $razorpayRefundId)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -740,20 +822,36 @@ class RZP_Webhook
             error_log(json_encode($log));
         }
 
+        // Razorpay redelivers a webhook until it is acknowledged, so the same refund.created can
+        // arrive more than once. Without this the order collects a second refund entry for one
+        // Razorpay refund, and its refunded total no longer matches what was actually refunded.
+        if ($this->isRefundAlreadyRecorded($order, $refundId))
+        {
+            rzpLogInfo("Woocommerce orderId: $orderId refund $refundId is already recorded, ignoring the event");
+
+            exit();
+        }
+
         $refundAmount = round(($data['payload']['refund']['entity']['amount'] / 100), 2);
 
         $refundReason = $data['payload']['refund']['entity']['notes']['comment'];
 
         try
         {
-            wc_create_refund(array(
+            $refund = wc_create_refund(array(
                 'amount'         => $refundAmount,
                 'reason'         => $refundReason,
                 'order_id'       => $orderId,
-                'refund_id'      => $refundId,
                 'line_items'     => array(),
                 'refund_payment' => false,
             ));
+
+            // Marks which Razorpay refund this entry came from, so a redelivery is recognised above
+            if (is_a($refund, 'WC_Order_Refund'))
+            {
+                $refund->update_meta_data(self::RZP_REFUND_ID_META, $refundId);
+                $refund->save();
+            }
 
             $order->add_order_note(__('Refund Id: ' . $refundId, 'woocommerce'));
 

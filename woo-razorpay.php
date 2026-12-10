@@ -209,6 +209,8 @@ function woocommerce_razorpay_init()
         const RAZORPAY_ORDER_ID_1CC          = 'razorpay_order_id_1cc';
         const RAZORPAY_SIGNATURE             = 'razorpay_signature';
         const RAZORPAY_WC_FORM_SUBMIT        = 'razorpay_wc_form_submit';
+        const RAZORPAY_WC_NONCE              = 'razorpay_wc_nonce';
+        const RAZORPAY_WC_CALLBACK_NONCE     = 'razorpay_wc_callback';
 
         const INR                            = 'INR';
         const CAPTURE                        = 'capture';
@@ -1761,12 +1763,18 @@ function woocommerce_razorpay_init()
             } else {
                 $this->enqueueCheckoutScripts($data);
 
+                // A callback without a payment id fails the order, and nothing in that request is signed.
+                // This nonce proves the request came from this shopper's own checkout page, so another
+                // party who learns the order key cannot move the order to failed.
+                $failureNonce = wp_create_nonce(self::RAZORPAY_WC_CALLBACK_NONCE);
+
                 return <<<EOT
 <form name='razorpayform' action="$redirectUrl" method="POST">
     <input type="hidden" name="razorpay_payment_id" id="razorpay_payment_id">
     <input type="hidden" name="razorpay_signature"  id="razorpay_signature" >
     <!-- This distinguishes all our various wordpress plugins -->
     <input type="hidden" name="razorpay_wc_form_submit" value="1">
+    <input type="hidden" name="razorpay_wc_nonce" value="$failureNonce">
 </form>
 <p id="msg-razorpay-success" class="woocommerce-info" style="display:none;background-color:rgba(176,176,176,.6);padding:1rem 1.5rem 1rem 3.5rem;border-top-style:solid;border-top-width:2px;">
 Please wait while we are processing your payment.
@@ -2101,10 +2109,21 @@ EOT;
 
                     // A valid signature stays valid for ever, so a callback can be replayed after the payment was
                     // refunded (for example by a failed wallet or gift card promotion) or has failed
-                    if ($this->isPaymentRefundedOrFailed($razorpayPaymentId))
+                    // Fetched once and shared by both checks below, so a callback still costs one
+                    // Razorpay call
+                    $callbackPayment = $this->fetchPaymentOrNull($razorpayPaymentId);
+
+                    if ($this->isPaymentRefundedOrFailed($razorpayPaymentId, $callbackPayment))
                     {
                         $success = false;
                         $error = 'WOOCOMMERCE_ERROR: Payment to Razorpay Failed. The payment is refunded or failed.';
+                    }
+                    // The signature proves which Razorpay order was paid, not that the amount paid
+                    // covers what this order is worth
+                    else if ($this->isPaidAmountSufficientForOrder($razorpayPaymentId, $order, $callbackPayment) === false)
+                    {
+                        $success = false;
+                        $error = 'WOOCOMMERCE_ERROR: Payment to Razorpay Failed. The amount paid does not cover the order total.';
                     }
 
                     $cartHash = get_transient(RZP_1CC_CART_HASH.$orderId);
@@ -2131,6 +2150,23 @@ EOT;
             }
             else
             {
+                // Nothing in a callback without a payment id is signed, so only this shopper's own
+                // checkout page may fail the order. Without the nonce the order is left untouched:
+                // a genuine failed payment still reaches the order through the webhook.
+                if (wp_verify_nonce(isset($_POST[self::RAZORPAY_WC_NONCE]) ? $_POST[self::RAZORPAY_WC_NONCE] : '', self::RAZORPAY_WC_CALLBACK_NONCE) === false)
+                {
+                    rzpLogError("check_razorpay_response: callback for orderId $orderId has no valid nonce, not failing the order");
+
+                    if (is1ccEnabled())
+                    {
+                        wp_redirect(wc_get_cart_url());
+                        exit;
+                    }
+
+                    wp_redirect(wc_get_checkout_url());
+                    exit;
+                }
+
                 if(isset($_POST[self::RAZORPAY_WC_FORM_SUBMIT]) && $_POST[self::RAZORPAY_WC_FORM_SUBMIT] ==1)
                 {
                     $success = false;
@@ -2227,24 +2263,99 @@ EOT;
          * returns false: the verified signature already proves the payment was authorised, and a Razorpay outage
          * must not leave a paid order unpaid.
          */
-        public function isPaymentRefundedOrFailed($razorpayPaymentId)
+        public function isPaymentRefundedOrFailed($razorpayPaymentId, $payment = null)
         {
-            try
+            if ($payment === null)
             {
-                $payment = $this->getRazorpayApiInstance()->payment->fetch($razorpayPaymentId);
-
-                $status = $payment['status'];
+                $payment = $this->fetchPaymentOrNull($razorpayPaymentId);
             }
-            catch (Exception $e)
-            {
-                rzpLogError("Payment status check failed for $razorpayPaymentId : " . $e->getMessage());
 
+            if ($payment === null or isset($payment['status']) === false)
+            {
                 return false;
             }
+
+            $status = $payment['status'];
 
             rzpLogInfo("Payment status check for $razorpayPaymentId : $status");
 
             return in_array($status, array('refunded', 'failed'), true);
+        }
+
+        /**
+         * Fetches a payment from Razorpay, or null when it cannot be fetched. Callers decide what a
+         * failed fetch means; none of them strand a paid order over it.
+         *
+         * @param string $razorpayPaymentId
+         * @return array|null
+         */
+        protected function fetchPaymentOrNull($razorpayPaymentId)
+        {
+            try
+            {
+                return $this->getRazorpayApiInstance()->payment->fetch($razorpayPaymentId);
+            }
+            catch (Exception $e)
+            {
+                rzpLogError("Payment fetch failed for $razorpayPaymentId : " . $e->getMessage());
+
+                return null;
+            }
+        }
+
+        /**
+         * True when the payment covers the order total, so an order is never completed for less
+         * than it is worth.
+         *
+         * Magic Checkout orders are exempt and return true without an API call: their total is
+         * written from the Razorpay order by update1ccOrderWC() as the order is finalised, so the
+         * stored total here is not yet the amount the shopper agreed to pay.
+         *
+         * Fails open when the payment cannot be fetched or reports no amount: the verified
+         * signature already proves the payment was authorised, and a Razorpay outage must not
+         * leave a paid order unpaid.
+         *
+         * @param string   $razorpayPaymentId
+         * @param WC_Order $order
+         * @return bool
+         */
+        public function isPaidAmountSufficientForOrder($razorpayPaymentId, $order, $payment = null)
+        {
+            if ($this->isHposEnabled)
+            {
+                $is1ccOrder = $order->get_meta('is_magic_checkout_order');
+            }
+            else
+            {
+                $is1ccOrder = get_post_meta($order->get_id(), 'is_magic_checkout_order', true);
+            }
+
+            if ($is1ccOrder === 'yes')
+            {
+                return true;
+            }
+
+            if ($payment === null)
+            {
+                $payment = $this->fetchPaymentOrNull($razorpayPaymentId);
+            }
+
+            if ($payment === null)
+            {
+                return true;
+            }
+
+            if (isset($payment['amount']) === false or is_numeric($payment['amount']) === false)
+            {
+                return true;
+            }
+
+            $orderAmount = (int) round($order->get_total() * 100);
+            $paidAmount  = (int) $payment['amount'];
+
+            rzpLogInfo("Payment amount check for $razorpayPaymentId : paid $paidAmount, order total $orderAmount");
+
+            return ($paidAmount >= $orderAmount);
         }
 
         protected function redirectUser($order)
