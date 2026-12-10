@@ -110,9 +110,36 @@ class Test_Callback_Finalisation extends WP_UnitTestCase
     /**
      * Stub the Razorpay API so payment->fetch returns $payment, or throws when $payment is an Exception.
      */
-    private function stubPaymentFetch($payment)
+    /**
+     * $razorpayOrder is what order->fetch() returns for the amount check. It defaults to the
+     * amount pendingOrder() is worth, so a callback that is otherwise good is not rejected.
+     */
+    private function stubPaymentFetch($payment, $razorpayOrder = array('amount' => 100000))
     {
         $api          = new stdClass();
+        $api->order   = new class($razorpayOrder)
+        {
+            private $order;
+
+            public $fetched = array();
+
+            public function __construct($order)
+            {
+                $this->order = $order;
+            }
+
+            public function fetch($id)
+            {
+                $this->fetched[] = $id;
+
+                if ($this->order instanceof Exception)
+                {
+                    throw $this->order;
+                }
+
+                return $this->order;
+            }
+        };
         $api->payment = new class($payment)
         {
             private $payment;

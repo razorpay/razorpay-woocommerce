@@ -2118,12 +2118,12 @@ EOT;
                         $success = false;
                         $error = 'WOOCOMMERCE_ERROR: Payment to Razorpay Failed. The payment is refunded or failed.';
                     }
-                    // The signature proves which Razorpay order was paid, not that the amount paid
-                    // covers what this order is worth
-                    else if ($this->isPaidAmountSufficientForOrder($razorpayPaymentId, $order, $callbackPayment) === false)
+                    // The signature proves which Razorpay order was paid, not that that order covers
+                    // what this order is worth
+                    else if ($this->isRazorpayOrderAmountSufficient($order) === false)
                     {
                         $success = false;
-                        $error = 'WOOCOMMERCE_ERROR: Payment to Razorpay Failed. The amount paid does not cover the order total.';
+                        $error = 'WOOCOMMERCE_ERROR: Payment to Razorpay Failed. The Razorpay order does not cover the order total.';
                     }
 
                     $cartHash = get_transient(RZP_1CC_CART_HASH.$orderId);
@@ -2304,30 +2304,38 @@ EOT;
         }
 
         /**
-         * True when the payment covers the order total, so an order is never completed for less
-         * than it is worth.
+         * True when the Razorpay order that was paid was created for at least this order's total,
+         * so an order is never completed for less than it is worth.
+         *
+         * This compares the Razorpay ORDER amount, not the amount paid. An offer (for example an
+         * instant bank discount) is settled against the order, so the payment legitimately comes in
+         * lower than the order amount while the order is still fully paid; comparing the amount paid
+         * would reject those payments. The Razorpay order amount is what the shopper's basket was
+         * worth when they were sent to pay, which is the value this check is for: it catches an order
+         * total that grew after its Razorpay order was created.
          *
          * Magic Checkout orders are exempt and return true without an API call: their total is
          * written from the Razorpay order by update1ccOrderWC() as the order is finalised, so the
          * stored total here is not yet the amount the shopper agreed to pay.
          *
-         * Fails open when the payment cannot be fetched or reports no amount: the verified
-         * signature already proves the payment was authorised, and a Razorpay outage must not
-         * leave a paid order unpaid.
+         * Fails open when there is no stored Razorpay order, it cannot be fetched, or it reports no
+         * amount: the verified signature already proves the payment was authorised, and a Razorpay
+         * outage must not leave a paid order unpaid.
          *
-         * @param string   $razorpayPaymentId
          * @param WC_Order $order
          * @return bool
          */
-        public function isPaidAmountSufficientForOrder($razorpayPaymentId, $order, $payment = null)
+        public function isRazorpayOrderAmountSufficient($order)
         {
+            $orderId = $order->get_id();
+
             if ($this->isHposEnabled)
             {
                 $is1ccOrder = $order->get_meta('is_magic_checkout_order');
             }
             else
             {
-                $is1ccOrder = get_post_meta($order->get_id(), 'is_magic_checkout_order', true);
+                $is1ccOrder = get_post_meta($orderId, 'is_magic_checkout_order', true);
             }
 
             if ($is1ccOrder === 'yes')
@@ -2335,27 +2343,57 @@ EOT;
                 return true;
             }
 
-            if ($payment === null)
+            $sessionKey = $this->getOrderSessionKey($orderId);
+
+            if ($this->isHposEnabled)
             {
-                $payment = $this->fetchPaymentOrNull($razorpayPaymentId);
+                $razorpayOrderId = $order->get_meta($sessionKey);
+            }
+            else
+            {
+                $razorpayOrderId = get_post_meta($orderId, $sessionKey, true);
             }
 
-            if ($payment === null)
+            if (empty($razorpayOrderId))
             {
                 return true;
             }
 
-            if (isset($payment['amount']) === false or is_numeric($payment['amount']) === false)
+            $razorpayOrder = $this->fetchRazorpayOrderOrNull($razorpayOrderId);
+
+            if ($razorpayOrder === null or
+                isset($razorpayOrder['amount']) === false or
+                is_numeric($razorpayOrder['amount']) === false)
             {
                 return true;
             }
 
-            $orderAmount = (int) round($order->get_total() * 100);
-            $paidAmount  = (int) $payment['amount'];
+            $orderAmount         = (int) round($order->get_total() * 100);
+            $razorpayOrderAmount = (int) $razorpayOrder['amount'];
 
-            rzpLogInfo("Payment amount check for $razorpayPaymentId : paid $paidAmount, order total $orderAmount");
+            rzpLogInfo("Order amount check for $razorpayOrderId : razorpay order $razorpayOrderAmount, order total $orderAmount");
 
-            return ($paidAmount >= $orderAmount);
+            return ($razorpayOrderAmount >= $orderAmount);
+        }
+
+        /**
+         * Fetches a Razorpay order, or null when it cannot be fetched.
+         *
+         * @param string $razorpayOrderId
+         * @return array|null
+         */
+        protected function fetchRazorpayOrderOrNull($razorpayOrderId)
+        {
+            try
+            {
+                return $this->getRazorpayApiInstance()->order->fetch($razorpayOrderId);
+            }
+            catch (Exception $e)
+            {
+                rzpLogError("Razorpay order fetch failed for $razorpayOrderId : " . $e->getMessage());
+
+                return null;
+            }
         }
 
         protected function redirectUser($order)

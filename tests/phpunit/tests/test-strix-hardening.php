@@ -50,48 +50,82 @@ class Test_Strix_Hardening extends WP_UnitTestCase
         return wc_get_order($id);
     }
 
-    // ------------------------------------------------- #14122 amount covers the order total
+    // ------------------------------------------------- #14122 Razorpay order covers the total
 
-    public function testPaymentCoveringTheOrderTotalIsSufficient()
+    /**
+     * The check compares the Razorpay ORDER amount with the WooCommerce total, so the gateway is
+     * stubbed to return a Razorpay order of a given amount.
+     */
+    private function gatewayReturningRazorpayOrder($razorpayOrder)
     {
-        $order = $this->order(500);
+        $gateway = Mockery::mock('WC_Razorpay')->makePartial()->shouldAllowMockingProtectedMethods();
+        $gateway->shouldReceive('fetchRazorpayOrderOrNull')->andReturn($razorpayOrder);
 
-        $this->assertTrue($this->callProtected('isPaidAmountSufficient',
-            array(array('amount' => 50000), $order, 50000)));
+        return $gateway;
     }
 
-    public function testPaymentOverTheOrderTotalIsSufficient()
+    private function orderWithRazorpayOrder($total, $magic = false)
     {
-        $order = $this->order(500);
+        $order = $this->order($total, $magic);
+        $id    = $order->get_id();
 
-        $this->assertTrue($this->callProtected('isPaidAmountSufficient',
-            array(array('amount' => 60000), $order, 50000)));
+        update_post_meta($id, ($magic ? 'razorpay_order_id_1cc' : 'razorpay_order_id') . $id, 'order_A');
+
+        return wc_get_order($id);
     }
 
-    public function testPaymentUnderTheOrderTotalIsNotSufficient()
+    public function testRazorpayOrderCoveringTheTotalIsSufficient()
     {
-        $order = $this->order(500);
+        $order   = $this->orderWithRazorpayOrder(500);
+        $gateway = $this->gatewayReturningRazorpayOrder(array('amount' => 50000));
 
-        $this->assertFalse($this->callProtected('isPaidAmountSufficient',
-            array(array('amount' => 100), $order, 50000)));
+        $this->assertTrue($gateway->isRazorpayOrderAmountSufficient($order));
+    }
+
+    public function testRazorpayOrderBelowTheTotalIsNotSufficient()
+    {
+        // The order total grew after its Razorpay order was created: the finding this check is for.
+        $order   = $this->orderWithRazorpayOrder(500);
+        $gateway = $this->gatewayReturningRazorpayOrder(array('amount' => 100));
+
+        $this->assertFalse($gateway->isRazorpayOrderAmountSufficient($order));
+    }
+
+    public function testOfferPaymentBelowTheRazorpayOrderIsStillSufficient()
+    {
+        // An instant bank discount settles against the order, so the shopper pays less than the
+        // Razorpay order amount while the order is still fully paid. The check must not reject it,
+        // which is why it compares the order amount and never the amount paid.
+        $order   = $this->orderWithRazorpayOrder(500);
+        $gateway = $this->gatewayReturningRazorpayOrder(array('amount' => 50000, 'amount_paid' => 45000));
+
+        $this->assertTrue($gateway->isRazorpayOrderAmountSufficient($order));
     }
 
     public function testMagicCheckoutOrderIsExemptFromTheAmountCheck()
     {
         // The 1cc total is written from the Razorpay order while the order is being finalised, so
         // the stored total here is not yet what the shopper agreed to pay.
-        $order = $this->order(500, true);
+        $order   = $this->orderWithRazorpayOrder(500, true);
+        $gateway = $this->gatewayReturningRazorpayOrder(array('amount' => 100));
 
-        $this->assertTrue($this->callProtected('isPaidAmountSufficient',
-            array(array('amount' => 100), $order, 50000)));
+        $this->assertTrue($gateway->isRazorpayOrderAmountSufficient($order));
     }
 
-    public function testPaymentWithoutAnAmountIsAcceptedSoNoOrderIsStranded()
+    public function testOrderWithoutAStoredRazorpayOrderIsAccepted()
     {
-        $order = $this->order(500);
+        $order   = $this->order(500);
+        $gateway = $this->gatewayReturningRazorpayOrder(array('amount' => 100));
 
-        $this->assertTrue($this->callProtected('isPaidAmountSufficient',
-            array(array('status' => 'captured'), $order, 50000)));
+        $this->assertTrue($gateway->isRazorpayOrderAmountSufficient($order));
+    }
+
+    public function testUnfetchableRazorpayOrderIsAcceptedSoNoOrderIsStranded()
+    {
+        $order   = $this->orderWithRazorpayOrder(500);
+        $gateway = $this->gatewayReturningRazorpayOrder(null);
+
+        $this->assertTrue($gateway->isRazorpayOrderAmountSufficient($order));
     }
 
     // ------------------------------------------------- #13569 refund is recorded once

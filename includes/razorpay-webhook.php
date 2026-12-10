@@ -349,9 +349,9 @@ class RZP_Webhook
 
         $amount = $this->getOrderAmountAsInteger($order);
 
-        if ($this->isPaidAmountSufficient($payment, $order, $amount) === false)
+        if ($this->razorpay->isRazorpayOrderAmountSufficient($order) === false)
         {
-            rzpLogError("Woocommerce orderId: $orderId webhook ignored, payment $razorpayPaymentId does not cover the order total");
+            rzpLogError("Woocommerce orderId: $orderId webhook ignored, the Razorpay order does not cover the order total");
 
             return;
         }
@@ -629,38 +629,6 @@ class RZP_Webhook
         $storedRazorpayOrderId = $order->get_meta($sessionKey);
 
         return (empty($storedRazorpayOrderId) === false and $storedRazorpayOrderId === $paymentOrderId);
-    }
-
-    /**
-     * True when the payment covers the order total, so an order is never completed for less than
-     * it is worth.
-     *
-     * Magic Checkout orders are exempt: their WooCommerce total is written from the Razorpay order
-     * (shipping, COD fee, promotions) by update1ccOrderWC() while the order is being finalised, so
-     * at this point the stored total is not yet the amount the shopper agreed to pay and comparing
-     * the two would reject genuine payments. Those orders are bound to their own Razorpay order by
-     * isPaymentForOrder() instead.
-     *
-     * A payment that does not report an amount is accepted, so a missing field cannot strand an order.
-     *
-     * @param array|ArrayAccess $payment
-     * @param WC_Order          $order
-     * @param int               $orderAmount Order total in the smallest currency unit
-     * @return bool
-     */
-    protected function isPaidAmountSufficient($payment, $order, $orderAmount)
-    {
-        if ($order->get_meta('is_magic_checkout_order') === 'yes')
-        {
-            return true;
-        }
-
-        if (isset($payment['amount']) === false or is_numeric($payment['amount']) === false)
-        {
-            return true;
-        }
-
-        return ((int) $payment['amount'] >= (int) $orderAmount);
     }
 
     /**
