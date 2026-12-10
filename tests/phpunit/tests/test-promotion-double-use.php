@@ -426,21 +426,35 @@ class Test_Promotion_Double_Use extends WP_UnitTestCase
         $this->assertStringNotContainsString('Razorpay payment successful', $this->noteText($fresh));
     }
 
-    // Removing the coupon line from a Magic Checkout draft must not give back a use the draft never took
-    public function testDraftCouponCleanupKeepsTheUsageCount()
+    // Removing the coupon from a Magic Checkout draft must not give back a use the draft never took, and must
+    // put the lines back to full price: Magic Checkout applies the coupon itself, so a discounted draft pays twice
+    public function testDraftCouponCleanupKeepsTheUsageCountAndRestoresTheFullPrice()
     {
         $coupon = $this->coupon('once', 1, 1);
 
+        $product = new WC_Product_Simple();
+        $product->set_regular_price('1000');
+        $product->save();
+
+        // What checkout builds from a cart with the coupon applied: the line already carries the discount
         $order = wc_create_order(array('status' => 'checkout-draft'));
-        $item  = new WC_Order_Item_Coupon();
+        $order->add_product($product, 1, array('subtotal' => 1000, 'total' => 900));
+        $item = new WC_Order_Item_Coupon();
         $item->set_code('once');
+        $item->set_discount(100);
         $order->add_item($item);
+        $order->calculate_totals();
         $order->save();
+
+        $this->assertEquals(900, $order->get_total());
 
         removeCouponLinesKeepingUsageCount($order);
         $order->calculate_totals();
 
-        $this->assertCount(0, $order->get_items('coupon'));
+        $fresh = wc_get_order($order->get_id());
+        $this->assertCount(0, $fresh->get_items('coupon'));
+        $this->assertEquals(1000, $fresh->get_total());
+        $this->assertEquals(0, $fresh->get_total_discount());
         $this->assertSame(1, (new WC_Coupon($coupon->get_id()))->get_usage_count());
     }
 

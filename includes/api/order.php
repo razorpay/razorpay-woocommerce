@@ -7,14 +7,22 @@
 use Automattic\WooCommerce\Utilities\OrderUtil;
 
 /**
- * Removes the coupon lines from a draft order. WC_Abstract_Order::remove_coupon() also decreases the coupon's usage
- * count, but a draft was never counted, so that would give back a use that another shopper's completed order took.
- * Totals are recalculated by the caller's calculate_totals().
+ * Removes the coupons from a draft order: Magic Checkout applies them itself, on the full price.
+ * WC_Abstract_Order::remove_coupon() is not used because it also decreases the coupon's usage count. A draft was
+ * never counted, so that would give back a use that another shopper's completed order took.
+ * The line totals are reset by hand: recalculate_coupons() is protected before WooCommerce 3.8.
  */
 function removeCouponLinesKeepingUsageCount($order)
 {
     foreach (array_keys($order->get_items('coupon')) as $itemId) {
         $order->remove_item($itemId);
+    }
+
+    // Each line still carries the coupon's discount; without this the draft total stays discounted and Magic
+    // Checkout takes the coupon off a second time
+    foreach ($order->get_items() as $item) {
+        $item->set_total($item->get_subtotal());
+        $item->set_total_tax($item->get_subtotal_tax());
     }
 }
 
