@@ -30,7 +30,7 @@ class Test_Order extends WP_UnitTestCase
 
         $response = createWcOrder($request);
 
-        $this->assertSame(400, $response->get_status());
+        $this->assertSame(401, $response->get_status());
         $this->assertSame('Authentication failed', $response->get_data()['message']);
     }
 
