@@ -140,6 +140,48 @@ class Test_Rest_Route_Guards extends WP_UnitTestCase
         $this->assertTrue(checkHmacSignature($request));
     }
 
+    /**
+     * Replay: a signed body from any other call, with the card number added in the URL.
+     * The signature covers the body only, so the handler must not see the URL value.
+     */
+    public function testSignedReplayCannotAddACardNumberInTheUrl()
+    {
+        foreach (array('application/json', 'text/plain') as $contentType)
+        {
+            $request = $this->post('/1cc/v1/giftcard/apply', array('order_id' => '987', 'contact' => '+919999999999'));
+            $request->set_header('Content-Type', $contentType);
+            $request->set_query_params(array('gift_card_number' => 'GIFT-0042'));
+            $_SERVER['HTTP_X_RAZORPAY_SIGNATURE'] = hash_hmac('sha256', $request->get_body(), $this->secret);
+
+            $this->assertTrue(checkHmacSignature($request), $contentType);
+            $this->assertArrayNotHasKey('gift_card_number', $request->get_params(), $contentType);
+
+            $response = rest_get_server()->dispatch($request);
+            $this->assertEquals(400, $response->get_status(), $contentType);
+            $this->assertArrayNotHasKey('gift_card_promotion', (array) $response->get_data(), $contentType);
+        }
+    }
+
+    public function testSignedReplayCannotAddUnsignedFormFields()
+    {
+        $request = $this->post('/1cc/v1/giftcard/apply', array('order_id' => '987'));
+        $request->set_header('Content-Type', 'multipart/form-data; boundary=x');
+        $request->set_body_params(array('gift_card_number' => 'GIFT-0042'));
+        $_SERVER['HTTP_X_RAZORPAY_SIGNATURE'] = hash_hmac('sha256', $request->get_body(), $this->secret);
+
+        $this->assertTrue(checkHmacSignature($request));
+        $this->assertArrayNotHasKey('gift_card_number', $request->get_params());
+    }
+
+    public function testSignedJsonBodyIsStillReadAfterTheGuard()
+    {
+        $request = $this->post('/1cc/v1/giftcard/apply', array('gift_card_number' => 'GIFT-0042'));
+        $_SERVER['HTTP_X_RAZORPAY_SIGNATURE'] = hash_hmac('sha256', $request->get_body(), $this->secret);
+
+        $this->assertTrue(checkHmacSignature($request));
+        $this->assertSame('GIFT-0042', $request->get_params()['gift_card_number']);
+    }
+
     // ---- Browser routes ----
 
     public function testBrowserRoutesWithoutNonceAreRejected()
