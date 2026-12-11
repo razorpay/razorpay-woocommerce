@@ -3,8 +3,8 @@
  * Plugin Name: 1 Razorpay
  * Plugin URI: https://razorpay.com
  * Description: Razorpay Payment Gateway Integration for WooCommerce.Razorpay Welcome Back Offer: New to Razorpay? Sign up to enjoy FREE payments* of INR 2 lakh till March 31st! Transact before January 10th to grab the offer.
- * Version: 4.8.9
- * Stable tag: 4.8.9
+ * Version: 4.8.10
+ * Stable tag: 4.8.10
  * Author: Team Razorpay
  * WC tested up to: 10.6.2
  * Author URI: https://razorpay.com
@@ -209,6 +209,8 @@ function woocommerce_razorpay_init()
         const RAZORPAY_ORDER_ID_1CC          = 'razorpay_order_id_1cc';
         const RAZORPAY_SIGNATURE             = 'razorpay_signature';
         const RAZORPAY_WC_FORM_SUBMIT        = 'razorpay_wc_form_submit';
+        const RAZORPAY_WC_NONCE              = 'razorpay_wc_nonce';
+        const RAZORPAY_WC_CALLBACK_NONCE     = 'razorpay_wc_callback';
 
         const INR                            = 'INR';
         const CAPTURE                        = 'capture';
@@ -396,6 +398,7 @@ function woocommerce_razorpay_init()
                 '1cc_min_cart_amount',
                 '1cc_min_COD_slab_amount',
                 '1cc_max_COD_slab_amount',
+                'giftcard_balance_guard',
               ));
 
               if ($isAccCreationAvailable) {
@@ -1087,6 +1090,21 @@ function woocommerce_razorpay_init()
             return $webhook;
         }
 
+        /**
+         * Without both API keys no Razorpay order can be created and no callback can be verified, so the gateway
+         * is not offered at checkout. Limited to this gateway id: add-ons that extend the class keep their own rule.
+         */
+        public function is_available()
+        {
+            if ($this->id === 'razorpay' &&
+                (empty($this->getSetting('key_id')) || empty($this->getSetting('key_secret'))))
+            {
+                return false;
+            }
+
+            return parent::is_available();
+        }
+
         public function admin_options()
         {
             echo '<h3>'.__('Razorpay Payment Gateway', $this->id) . '</h3>';
@@ -1520,7 +1538,8 @@ function woocommerce_razorpay_init()
                 ];
                 $trackObject->rzpTrackDataLake('razorpay.order.amount.validation.failed', $properties);
 
-                return "RAZORPAY ERROR: Order fetch failed with the message '$message'";
+                // Not verified: the caller creates a fresh Razorpay order instead of reusing this one
+                return false;
             }
 
             $orderCreationData = $this->getOrderCreationData($orderId);
@@ -1690,24 +1709,26 @@ function woocommerce_razorpay_init()
         {
             $url = Api::getFullUrl("checkout/embedded");
 
+            // Every value below comes from the order (buyer name, email, contact) or from settings and lands in
+            // an HTML attribute, so each one is escaped
             $formFields = "";
             foreach ($data as $fieldKey => $val) {
                 if(in_array($fieldKey, array('notes', 'prefill', '_')))
                 {
                     foreach ($data[$fieldKey] as $field => $fieldVal) {
-                        $formFields .= "<input type='hidden' name='$fieldKey" ."[$field]"."' value='$fieldVal'> \n";
+                        $formFields .= "<input type='hidden' name='" . esc_attr($fieldKey . "[$field]") . "' value='" . esc_attr($fieldVal) . "'> \n";
                     }
                 }
             }
 
-            return '<form method="POST" action="'.$url.'" id="checkoutForm">
-                    <input type="hidden" name="key_id" value="'.$data['key'].'">
-                    <input type="hidden" name="order_id" value="'.$data['order_id'].'">
-                    <input type="hidden" name="name" value="'.$data['name'].'">
-                    <input type="hidden" name="description" value="'.$data['description'].'">
-                    <input type="hidden" name="image" value="'.$data['preference']['image'].'">
-                    <input type="hidden" name="callback_url" value="'.$data['callback_url'].'">
-                    <input type="hidden" name="cancel_url" value="'.$data['cancel_url'].'">
+            return '<form method="POST" action="'.esc_url($url).'" id="checkoutForm">
+                    <input type="hidden" name="key_id" value="'.esc_attr($data['key']).'">
+                    <input type="hidden" name="order_id" value="'.esc_attr($data['order_id']).'">
+                    <input type="hidden" name="name" value="'.esc_attr($data['name']).'">
+                    <input type="hidden" name="description" value="'.esc_attr($data['description']).'">
+                    <input type="hidden" name="image" value="'.esc_attr($data['preference']['image']).'">
+                    <input type="hidden" name="callback_url" value="'.esc_attr($data['callback_url']).'">
+                    <input type="hidden" name="cancel_url" value="'.esc_attr($data['cancel_url']).'">
                     '. $formFields .'
                 </form>';
 
@@ -1742,12 +1763,18 @@ function woocommerce_razorpay_init()
             } else {
                 $this->enqueueCheckoutScripts($data);
 
+                // A callback without a payment id fails the order, and nothing in that request is signed.
+                // This nonce proves the request came from this shopper's own checkout page, so another
+                // party who learns the order key cannot move the order to failed.
+                $failureNonce = wp_create_nonce(self::RAZORPAY_WC_CALLBACK_NONCE);
+
                 return <<<EOT
 <form name='razorpayform' action="$redirectUrl" method="POST">
     <input type="hidden" name="razorpay_payment_id" id="razorpay_payment_id">
     <input type="hidden" name="razorpay_signature"  id="razorpay_signature" >
     <!-- This distinguishes all our various wordpress plugins -->
     <input type="hidden" name="razorpay_wc_form_submit" value="1">
+    <input type="hidden" name="razorpay_wc_nonce" value="$failureNonce">
 </form>
 <p id="msg-razorpay-success" class="woocommerce-info" style="display:none;background-color:rgba(176,176,176,.6);padding:1rem 1.5rem 1rem 3.5rem;border-top-style:solid;border-top-width:2px;">
 Please wait while we are processing your payment.
@@ -2080,6 +2107,25 @@ EOT;
                     $success = true;
                     $razorpayPaymentId = sanitize_text_field($_POST[self::RAZORPAY_PAYMENT_ID]);
 
+                    // A valid signature stays valid for ever, so a callback can be replayed after the payment was
+                    // refunded (for example by a failed wallet or gift card promotion) or has failed
+                    // Fetched once and shared by both checks below, so a callback still costs one
+                    // Razorpay call
+                    $callbackPayment = $this->fetchPaymentOrNull($razorpayPaymentId);
+
+                    if ($this->isPaymentRefundedOrFailed($razorpayPaymentId, $callbackPayment))
+                    {
+                        $success = false;
+                        $error = 'WOOCOMMERCE_ERROR: Payment to Razorpay Failed. The payment is refunded or failed.';
+                    }
+                    // The signature proves which Razorpay order was paid, not that that order covers
+                    // what this order is worth
+                    else if ($this->isRazorpayOrderAmountSufficient($order) === false)
+                    {
+                        $success = false;
+                        $error = 'WOOCOMMERCE_ERROR: Payment to Razorpay Failed. The Razorpay order does not cover the order total.';
+                    }
+
                     $cartHash = get_transient(RZP_1CC_CART_HASH.$orderId);
 
                     if ($cartHash != false)
@@ -2104,6 +2150,23 @@ EOT;
             }
             else
             {
+                // Nothing in a callback without a payment id is signed, so only this shopper's own
+                // checkout page may fail the order. Without the nonce the order is left untouched:
+                // a genuine failed payment still reaches the order through the webhook.
+                if (wp_verify_nonce(isset($_POST[self::RAZORPAY_WC_NONCE]) ? $_POST[self::RAZORPAY_WC_NONCE] : '', self::RAZORPAY_WC_CALLBACK_NONCE) === false)
+                {
+                    rzpLogError("check_razorpay_response: callback for orderId $orderId has no valid nonce, not failing the order");
+
+                    if (is1ccEnabled())
+                    {
+                        wp_redirect(wc_get_cart_url());
+                        exit;
+                    }
+
+                    wp_redirect(wc_get_checkout_url());
+                    exit;
+                }
+
                 if(isset($_POST[self::RAZORPAY_WC_FORM_SUBMIT]) && $_POST[self::RAZORPAY_WC_FORM_SUBMIT] ==1)
                 {
                     $success = false;
@@ -2153,9 +2216,10 @@ EOT;
                 exit;
             }
 
-            $this->updateOrder($order, $success, $error, $razorpayPaymentId, null);
+            $finalised = $this->updateOrder($order, $success, $error, $razorpayPaymentId, null);
 
-            if ($success)
+            // false: another run holds this order, so the queue row stays open for the webhook cron
+            if ($success && $finalised !== false)
             {
                 try
                 {
@@ -2194,8 +2258,153 @@ EOT;
             $this->redirectUser($order);
         }
 
+        /**
+         * True when Razorpay reports the payment as refunded or failed. If the payment cannot be fetched this
+         * returns false: the verified signature already proves the payment was authorised, and a Razorpay outage
+         * must not leave a paid order unpaid.
+         */
+        public function isPaymentRefundedOrFailed($razorpayPaymentId, $payment = null)
+        {
+            if ($payment === null)
+            {
+                $payment = $this->fetchPaymentOrNull($razorpayPaymentId);
+            }
+
+            if ($payment === null or isset($payment['status']) === false)
+            {
+                return false;
+            }
+
+            $status = $payment['status'];
+
+            rzpLogInfo("Payment status check for $razorpayPaymentId : $status");
+
+            return in_array($status, array('refunded', 'failed'), true);
+        }
+
+        /**
+         * Fetches a payment from Razorpay, or null when it cannot be fetched. Callers decide what a
+         * failed fetch means; none of them strand a paid order over it.
+         *
+         * @param string $razorpayPaymentId
+         * @return array|null
+         */
+        protected function fetchPaymentOrNull($razorpayPaymentId)
+        {
+            try
+            {
+                return $this->getRazorpayApiInstance()->payment->fetch($razorpayPaymentId);
+            }
+            catch (Exception $e)
+            {
+                rzpLogError("Payment fetch failed for $razorpayPaymentId : " . $e->getMessage());
+
+                return null;
+            }
+        }
+
+        /**
+         * True when the Razorpay order that was paid was created for at least this order's total,
+         * so an order is never completed for less than it is worth.
+         *
+         * This compares the Razorpay ORDER amount, not the amount paid. An offer (for example an
+         * instant bank discount) is settled against the order, so the payment legitimately comes in
+         * lower than the order amount while the order is still fully paid; comparing the amount paid
+         * would reject those payments. The Razorpay order amount is what the shopper's basket was
+         * worth when they were sent to pay, which is the value this check is for: it catches an order
+         * total that grew after its Razorpay order was created.
+         *
+         * Magic Checkout orders are exempt and return true without an API call: their total is
+         * written from the Razorpay order by update1ccOrderWC() as the order is finalised, so the
+         * stored total here is not yet the amount the shopper agreed to pay.
+         *
+         * Fails open when there is no stored Razorpay order, it cannot be fetched, or it reports no
+         * amount: the verified signature already proves the payment was authorised, and a Razorpay
+         * outage must not leave a paid order unpaid.
+         *
+         * @param WC_Order $order
+         * @return bool
+         */
+        public function isRazorpayOrderAmountSufficient($order)
+        {
+            $orderId = $order->get_id();
+
+            if ($this->isHposEnabled)
+            {
+                $is1ccOrder = $order->get_meta('is_magic_checkout_order');
+            }
+            else
+            {
+                $is1ccOrder = get_post_meta($orderId, 'is_magic_checkout_order', true);
+            }
+
+            if ($is1ccOrder === 'yes')
+            {
+                return true;
+            }
+
+            $sessionKey = $this->getOrderSessionKey($orderId);
+
+            if ($this->isHposEnabled)
+            {
+                $razorpayOrderId = $order->get_meta($sessionKey);
+            }
+            else
+            {
+                $razorpayOrderId = get_post_meta($orderId, $sessionKey, true);
+            }
+
+            if (empty($razorpayOrderId))
+            {
+                return true;
+            }
+
+            $razorpayOrder = $this->fetchRazorpayOrderOrNull($razorpayOrderId);
+
+            if ($razorpayOrder === null or
+                isset($razorpayOrder['amount']) === false or
+                is_numeric($razorpayOrder['amount']) === false)
+            {
+                return true;
+            }
+
+            $orderAmount         = (int) round($order->get_total() * 100);
+            $razorpayOrderAmount = (int) $razorpayOrder['amount'];
+
+            rzpLogInfo("Order amount check for $razorpayOrderId : razorpay order $razorpayOrderAmount, order total $orderAmount");
+
+            return ($razorpayOrderAmount >= $orderAmount);
+        }
+
+        /**
+         * Fetches a Razorpay order, or null when it cannot be fetched.
+         *
+         * @param string $razorpayOrderId
+         * @return array|null
+         */
+        protected function fetchRazorpayOrderOrNull($razorpayOrderId)
+        {
+            try
+            {
+                return $this->getRazorpayApiInstance()->order->fetch($razorpayOrderId);
+            }
+            catch (Exception $e)
+            {
+                rzpLogError("Razorpay order fetch failed for $razorpayOrderId : " . $e->getMessage());
+
+                return null;
+            }
+        }
+
         protected function redirectUser($order)
         {
+            // PLUG-04: an order the gift card check blocked (for example by the webhook cron, before this callback)
+            // was not placed, so the shopper goes to the cart with a notice, not to the thank-you page
+            if ($this->isGiftCardOrderBlocked($order))
+            {
+                $this->redirectBlockedGiftCardShopper($order);
+            }
+
             $redirectUrl = $this->get_return_url($order);
 
             wp_redirect($redirectUrl);
@@ -2207,6 +2416,12 @@ EOT;
             rzpLogInfo("verifySignature orderId: $orderId");
 
             global $woocommerce;
+
+            // With a blank key secret the HMAC key is empty, so anyone can compute a signature that verifies
+            if (empty($this->getSetting('key_secret')))
+            {
+                throw new Errors\SignatureVerificationError('Razorpay key secret is not configured');
+            }
 
             $api = $this->getRazorpayApiInstance();
 
@@ -2226,7 +2441,14 @@ EOT;
                 $razorpayOrderId = get_post_meta($orderId, $sessionKey, true);
             }
 
-            $attributes[self::RAZORPAY_ORDER_ID] = $razorpayOrderId?? '';
+            // The signature binds the payment to the Razorpay order this plugin created for the order. Without a
+            // stored id (for example an order placed with another gateway) there is nothing to bind it to.
+            if (empty($razorpayOrderId))
+            {
+                throw new Errors\SignatureVerificationError('No Razorpay order is stored for this order');
+            }
+
+            $attributes[self::RAZORPAY_ORDER_ID] = $razorpayOrderId;
             rzpLogInfo("verifySignature attr");
             rzpLogInfo(json_encode($attributes));
             $api->utility->verifyPaymentSignature($attributes);
@@ -2273,9 +2495,12 @@ EOT;
          * Modifies existing order and handles success case
          *
          * @param $success, & $order
+         * @return false|null false when the order was left for the run that already holds its lock
          */
         public function updateOrder(& $order, $success, $errorMessage, $razorpayPaymentId, $virtualAccountId = null, $webhook = false)
         {
+            $orderLock = null;
+
             try
             {
                 global $woocommerce;
@@ -2284,8 +2509,36 @@ EOT;
 
                 rzpLogInfo("updateOrder orderId: $orderId , razorpayPaymentId: $razorpayPaymentId , success: $success");
 
+                // PLUG-04: an order blocked by the gift card check is never completed or failed, whichever path calls this
+                if ($this->isGiftCardOrderBlocked(wc_get_order($orderId)))
+                {
+                    rzpLogInfo("updateOrder: orderId $orderId is blocked by the gift card check, not processing");
+
+                    return;
+                }
+
                 if ($success === true)
                 {
+                    // One run finalises an order. The callback and the webhook run in separate processes, so the
+                    // claim has to be atomic and has to come before any side effect (transfers, debits, emails).
+                    // Callers treat false as "not finalised".
+                    if ($this->acquireLock("order_$orderId") === false)
+                    {
+                        rzpLogInfo("updateOrder: orderId $orderId is under process by another run, not completing");
+
+                        return false;
+                    }
+
+                    $orderLock = "order_$orderId";
+
+                    // The run that held the lock before this one may have completed the order already
+                    if ($this->isOrderPaidInDatabase($orderId))
+                    {
+                        rzpLogInfo("updateOrder: orderId $orderId was already completed by another run");
+
+                        return;
+                    }
+
                     try
                     {
                         if ($this->isHposEnabled) {
@@ -2300,18 +2553,32 @@ EOT;
                         {
                             rzpLogInfo("Order details update initiated step 1 for the orderId: $orderId");
 
-                            //To verify whether the 1cc update order function already under execution or not
-                            if(get_transient('wc_order_under_process_'.$orderId) === false)
+                            // false only when the gift card check blocked the order (PLUG-04)
+                            if ($this->update1ccOrderWC($order, $orderId, $razorpayPaymentId) === false)
                             {
-                                rzpLogInfo("Order details update initiated step 2 for the orderId: $orderId");
-
-                                $this->update1ccOrderWC($order, $orderId, $razorpayPaymentId);
+                                return;
                             }
-
                         }
                     } catch (Exception $e) {
                         $message = $e->getMessage();
                         rzpLogError("Failed to update 1cc flow with error : $message");
+
+                        // PLUG-04: a checked gift card order whose update failed before any gift card or wallet debit
+                        // must not be completed below, or the card keeps its balance and can be spent again. Once a
+                        // debit has started, it completes as before so the shopper does not lose the debited balance.
+                        if ($this->giftCardCheckedOrderId === (int) $orderId && $this->giftCardDebitStartedOrderId !== (int) $orderId)
+                        {
+                            $payment = $this->getRazorpayApiInstance()->payment->fetch($razorpayPaymentId);
+                            $this->blockGiftCardOrder($orderId, $payment, "order update failed before any gift card or wallet debit: $message");
+
+                            return;
+                        }
+                    }
+
+                    // PLUG-04: a concurrent run may have blocked this gift card order while this one was processing it
+                    if ($this->giftCardCheckedOrderId === (int) $orderId && $this->isGiftCardOrderBlocked(wc_get_order($orderId)))
+                    {
+                        return;
                     }
 
                     $payment_method=$order->get_payment_method();
@@ -2387,6 +2654,114 @@ EOT;
                 ];
                 $trackObject->rzpTrackDataLake('razorpay.update.order.failed', $properties);
             }
+            finally
+            {
+                // Not reached when a step exits the request (a promotion refund redirects and exits): the lock then
+                // stays until it expires, so no other run completes an order whose payment was just refunded.
+                if ($orderLock !== null)
+                {
+                    $this->releaseLock($orderLock);
+                }
+
+                // Held until here so the coupon usage WooCommerce records on completion is visible to the next order
+                $this->releasePromotionLocks();
+            }
+        }
+
+        const LOCK_OPTION_PREFIX = 'rzp_wc_lock_';
+
+        // Seconds after which a lock left behind by a dead request can be taken over. Longer than a request is
+        // allowed to run on common hosts; a run that outlives it could be overtaken while still working.
+        const LOCK_TTL = 300;
+
+        // Locks this request holds: name => expiry stored in the row
+        protected $heldLocks = array();
+
+        /**
+         * Claim a lock that only one PHP process can hold. A transient cannot do this (two processes can both read
+         * "not set"), so the claim is a single INSERT IGNORE on the unique option_name, the way WP_Upgrader does it.
+         * The row holds the expiry time; an expired row is taken over with one conditional UPDATE.
+         */
+        public function acquireLock($name, $ttl = self::LOCK_TTL)
+        {
+            global $wpdb;
+
+            $option = self::LOCK_OPTION_PREFIX . $name;
+            $now    = time();
+            $expiry = (string) ($now + $ttl);
+
+            $claimed = $wpdb->query($wpdb->prepare(
+                "INSERT IGNORE INTO `$wpdb->options` (`option_name`, `option_value`, `autoload`) VALUES (%s, %s, 'no')",
+                $option,
+                $expiry
+            ));
+
+            if ($claimed !== 1)
+            {
+                $claimed = $wpdb->query($wpdb->prepare(
+                    "UPDATE `$wpdb->options` SET `option_value` = %s WHERE `option_name` = %s AND `option_value` < %d",
+                    $expiry,
+                    $option,
+                    $now
+                ));
+            }
+
+            if ($claimed !== 1)
+            {
+                return false;
+            }
+
+            $this->heldLocks[$name] = $expiry;
+
+            return true;
+        }
+
+        // Releases only a lock this request still owns: after a takeover the stored expiry is someone else's
+        public function releaseLock($name)
+        {
+            global $wpdb;
+
+            if (isset($this->heldLocks[$name]) === false)
+            {
+                return;
+            }
+
+            $wpdb->query($wpdb->prepare(
+                "DELETE FROM `$wpdb->options` WHERE `option_name` = %s AND `option_value` = %s",
+                self::LOCK_OPTION_PREFIX . $name,
+                $this->heldLocks[$name]
+            ));
+
+            unset($this->heldLocks[$name]);
+        }
+
+        // A request that exits while holding a lock (see updateOrder) leaves its row behind; the webhook cron clears them
+        public static function deleteExpiredLocks()
+        {
+            global $wpdb;
+
+            $wpdb->query($wpdb->prepare(
+                "DELETE FROM `$wpdb->options` WHERE `option_name` LIKE %s AND `option_value` < %d",
+                $wpdb->esc_like(self::LOCK_OPTION_PREFIX) . '%',
+                time()
+            ));
+        }
+
+        // Order status straight from the database: this request's cached order may predate another run's update
+        public function isOrderPaidInDatabase($orderId)
+        {
+            global $wpdb;
+
+            if ($this->isHposEnabled)
+            {
+                $status = $wpdb->get_var($wpdb->prepare("SELECT status FROM {$wpdb->prefix}wc_orders WHERE id = %d", $orderId));
+            }
+            else
+            {
+                $status = $wpdb->get_var($wpdb->prepare("SELECT post_status FROM $wpdb->posts WHERE ID = %d", $orderId));
+            }
+
+            return in_array(preg_replace('/^wc-/', '', (string) $status), wc_get_is_paid_statuses(), true);
         }
 
         public function update1ccOrderWC(& $order, $wcOrderId, $razorpayPaymentId)
@@ -2395,9 +2770,6 @@ EOT;
 
             $logObj = array();
             rzpLogInfo("update1ccOrderWC wcOrderId: $wcOrderId, razorpayPaymentId: $razorpayPaymentId");
-
-            //To avoid the symultanious update from callback and webhook
-            set_transient('wc_order_under_process_'.$wcOrderId, true, 300);
 
             $api = $this->getRazorpayApiInstance();
             $sessionKey = $this->getOrderSessionKey($wcOrderId);
@@ -2412,6 +2784,68 @@ EOT;
             }
 
             $razorpayData = $api->order->fetch($razorpayOrderId);
+
+            // PLUG-04: orders with a gift card re-check balances first. Anything below can throw (for example an email
+            // that WordPress rejects), and updateOrder then completes the order without running promotions. On failure
+            // the order is blocked and nothing below runs. Orders without a gift card continue unchanged.
+            if ($this->isGiftCardGuardEnabled())
+            {
+                // Two orders that use the same gift card or limited coupon are checked and debited one at a time
+                $this->claimPromotionLocks($razorpayData, $order);
+
+                // A coupon that reached its usage limit while this shopper was paying is handled like a gift card
+                // that ran out: the order is blocked and refunded, not completed at the discounted amount
+                try
+                {
+                    $couponFailure = $this->couponPromotionFailure($razorpayData, $order);
+                }
+                catch (Throwable $e)
+                {
+                    // Fail closed: a coupon that could not be checked is not honoured
+                    $couponFailure = 'coupon check error: ' . $e->getMessage();
+                }
+
+                if ($couponFailure !== null)
+                {
+                    // If the payment cannot be fetched (Razorpay 5xx/timeout) the order is still blocked, then
+                    // flagged for a manual refund. Throwing here would let a coupon-only order be completed.
+                    try
+                    {
+                        $payment = $api->payment->fetch($razorpayPaymentId);
+                    }
+                    catch (Throwable $e)
+                    {
+                        rzpLogError("Payment $razorpayPaymentId fetch failed while blocking orderId: $wcOrderId: " . $e->getMessage());
+                        $payment = null;
+                    }
+
+                    $this->blockGiftCardOrder($wcOrderId, $payment, $couponFailure, $razorpayPaymentId);
+
+                    return false;
+                }
+            }
+
+            if ($this->isGiftCardGuardEnabled() && $this->hasGiftCardPromotion($razorpayData))
+            {
+                $this->giftCardCheckedOrderId = (int) $wcOrderId;
+
+                try
+                {
+                    $giftCardFailure = $this->giftCardPromotionFailure($razorpayData, $order);
+                }
+                catch (Throwable $e)
+                {
+                    // Fail closed: if the check itself breaks, the card was not verified
+                    $giftCardFailure = 'gift card check error: ' . $e->getMessage();
+                }
+
+                if ($giftCardFailure !== null)
+                {
+                    $this->blockGiftCardOrder($wcOrderId, $api->payment->fetch($razorpayPaymentId), $giftCardFailure);
+
+                    return false;
+                }
+            }
 
             $this->UpdateOrderAddress($razorpayData, $order);
 
@@ -2623,6 +3057,472 @@ EOT;
             }
         }
 
+        // PLUG-04 (gift card double spend): set on orders blocked by the post-payment gift card re-check
+        const GIFTCARD_BLOCKED_META = '_rzp_giftcard_blocked';
+
+        // Order id whose gift card promotions this request checked; used by the pre-completion re-check
+        protected $giftCardCheckedOrderId = null;
+
+        // Order id whose gift card or wallet debits this request started
+        protected $giftCardDebitStartedOrderId = null;
+
+        // Kill switch: on unless the merchant explicitly set it to 'no'
+        public function isGiftCardGuardEnabled()
+        {
+            return $this->getSetting('giftcard_balance_guard') !== 'no';
+        }
+
+        // A blocked order is never completed or failed later. Ignores the kill switch: the meta only exists if the guard was on.
+        public function isGiftCardOrderBlocked($order)
+        {
+            return $order && $order->get_meta(self::GIFTCARD_BLOCKED_META) !== '';
+        }
+
+        // The same block flag is used for coupons; its value says which check failed
+        protected function isCouponBlock($order)
+        {
+            return strpos((string) $order->get_meta(self::GIFTCARD_BLOCKED_META), 'coupon ') === 0;
+        }
+
+        protected function hasGiftCardPromotion($razorpayData)
+        {
+            foreach ($razorpayData['promotions'] ?? array() as $promotion)
+            {
+                if (($promotion['type'] ?? null) === 'gift_card')
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /**
+         * Why the gift card (and Terra wallet) promotions can no longer be honoured, or null. Compared in paise against
+         * each card's total use; the wallet is checked here so a wallet failure cannot follow a card debit.
+         */
+        protected function giftCardPromotionFailure($razorpayData, $order)
+        {
+            $cards       = array();
+            $walletPaise = 0;
+
+            foreach ($razorpayData['promotions'] as $promotion)
+            {
+                if ($promotion['type'] === 'gift_card')
+                {
+                    // Card lookups ignore case, so "ABCD" and "abcd" are one card: sum them together
+                    $code = (string) $promotion['code'];
+                    $key  = strtoupper(trim($code));
+
+                    $cards[$key]['code']  = $cards[$key]['code'] ?? $code;
+                    $cards[$key]['paise'] = ($cards[$key]['paise'] ?? 0) + (int) $promotion['value'];
+                }
+                else if ($promotion['type'] === 'terra_wallet')
+                {
+                    $walletPaise += (int) $promotion['value'];
+                }
+            }
+
+            foreach ($cards as $card)
+            {
+                if ($this->isBalanceInsufficient($this->giftCardBalance($card['code']), $card['paise']))
+                {
+                    // Card codes are bearer values: keep only the last 4 characters in notes and logs
+                    return 'gift card ending ' . substr($card['code'], -4) . ' cannot cover ' . ($card['paise'] / 100);
+                }
+            }
+
+            if ($walletPaise > 0)
+            {
+                if (is_plugin_active('woo-wallet/woo-wallet.php') === false)
+                {
+                    return 'Terra Wallet plugin is not active';
+                }
+
+                // Same comparison as the wallet step in handlePromotions, so we never pass what it would then reject
+                if (woo_wallet()->wallet->get_wallet_balance($order->get_user_id(), 'edit') < $walletPaise / 100)
+                {
+                    return 'Terra Wallet balance cannot cover ' . ($walletPaise / 100);
+                }
+            }
+
+            return null;
+        }
+
+        const PROMOTION_LOCK_PREFIX = 'promo_';
+
+        // A dead request must not hold a coupon or card for long; a live one finishes well inside this
+        const PROMOTION_LOCK_TTL = 60;
+
+        // Seconds an order waits for another order that is using the same coupon or card
+        const PROMOTION_LOCK_WAIT = 10;
+
+        /**
+         * Lock names for the promotions that two orders must not use at the same moment: every gift card, and
+         * coupons with a usage limit. Unlimited coupons need no lock. Sorted, so two orders claim in one order.
+         */
+        protected function promotionLockNames($razorpayData, $order = null)
+        {
+            $names = array();
+
+            foreach ($razorpayData['promotions'] ?? array() as $promotion)
+            {
+                $code = strtolower(trim((string) ($promotion['code'] ?? '')));
+                $type = $promotion['type'] ?? null;
+
+                if ($code === '' || $type === 'terra_wallet')
+                {
+                    continue;
+                }
+
+                // Hashed: codes are bearer values and option names are length-limited
+                if ($type === 'gift_card')
+                {
+                    $names[] = self::PROMOTION_LOCK_PREFIX . md5('card|' . $code);
+
+                    continue;
+                }
+
+                $coupon = $this->limitedCoupon($code);
+
+                if ($coupon === null)
+                {
+                    continue;
+                }
+
+                // An overall limit is shared by every shopper: one lock per code. A per-customer limit only concerns
+                // one shopper: lock per code and customer, so unrelated shoppers do not queue behind each other.
+                if ($coupon->get_usage_limit() > 0)
+                {
+                    $names[] = self::PROMOTION_LOCK_PREFIX . md5('coupon|' . $code);
+                }
+                else
+                {
+                    list($email, $userId) = $this->couponCustomer($razorpayData, $order);
+
+                    $names[] = self::PROMOTION_LOCK_PREFIX . md5('coupon|' . $code . '|' . ($userId > 0 ? 'user:' . $userId : 'email:' . $email));
+                }
+            }
+
+            $names = array_unique($names);
+            sort($names);
+
+            return $names;
+        }
+
+        // Waits for another order to finish with the same code. On timeout the order goes on unprotected and
+        // relies on the re-checks: refusing a paid order because a lock was slow would be worse.
+        protected function claimPromotionLocks($razorpayData, $order = null)
+        {
+            // Blocking an order ends the request with exit, which skips the finally in updateOrder. The next
+            // order with the same code must not wait for a lock nobody is using.
+            add_action('shutdown', array($this, 'releasePromotionLocks'));
+
+            $deadline = microtime(true) + self::PROMOTION_LOCK_WAIT;
+
+            foreach ($this->promotionLockNames($razorpayData, $order) as $name)
+            {
+                while ($this->acquireLock($name, self::PROMOTION_LOCK_TTL) === false)
+                {
+                    if (microtime(true) >= $deadline)
+                    {
+                        rzpLogError("Promotion lock $name not released in time, continuing without it");
+
+                        break;
+                    }
+
+                    usleep(200000);
+                }
+            }
+        }
+
+        public function releasePromotionLocks()
+        {
+            foreach (array_keys($this->heldLocks) as $name)
+            {
+                if (strpos($name, self::PROMOTION_LOCK_PREFIX) === 0)
+                {
+                    $this->releaseLock($name);
+                }
+            }
+        }
+
+        // The WooCommerce coupon for a code when it has an overall or per-customer usage limit, else null.
+        // Read past the object cache: another order may have used the coupon since this request started.
+        protected function limitedCoupon($code)
+        {
+            $couponId = wc_get_coupon_id_by_code($code);
+
+            if (empty($couponId))
+            {
+                return null;
+            }
+
+            clean_post_cache($couponId);
+
+            $coupon = new WC_Coupon($couponId);
+
+            return ($coupon->get_usage_limit() > 0 || $coupon->get_usage_limit_per_user() > 0) ? $coupon : null;
+        }
+
+        // Lowercase email and user id the coupon's per-customer limit is counted against
+        protected function couponCustomer($razorpayData, $order)
+        {
+            $email  = strtolower((string) ($razorpayData['customer_details']['email'] ?? ($order ? $order->get_billing_email() : '')));
+            $user   = $email !== '' ? get_user_by('email', $email) : false;
+            $userId = $user ? (int) $user->ID : ($order ? (int) $order->get_user_id() : 0);
+
+            return array($email, $userId);
+        }
+
+        /**
+         * Why a coupon promotion can no longer be honoured, or null. Only usage limits are checked: they are the
+         * rules another order can change between "applied in checkout" and "paid".
+         */
+        protected function couponPromotionFailure($razorpayData, $order)
+        {
+            // A coupon this order was already counted for is not a second use
+            $alreadyCounted = $order->get_data_store()->get_recorded_coupon_usage_counts($order)
+                ? array_map('strtolower', method_exists($order, 'get_coupon_codes') ? $order->get_coupon_codes() : $order->get_used_coupons())
+                : array();
+
+            list($email, $userId) = $this->couponCustomer($razorpayData, $order);
+
+            foreach ($razorpayData['promotions'] ?? array() as $promotion)
+            {
+                $code = strtolower(trim((string) ($promotion['code'] ?? '')));
+
+                if ($code === '' || in_array($promotion['type'] ?? null, array('gift_card', 'terra_wallet'), true) || in_array($code, $alreadyCounted, true))
+                {
+                    continue;
+                }
+
+                $coupon = $this->limitedCoupon($code);
+
+                if ($coupon === null)
+                {
+                    continue;
+                }
+
+                if ($coupon->get_usage_limit() > 0 && $coupon->get_usage_count() >= $coupon->get_usage_limit())
+                {
+                    return "coupon $code has reached its usage limit";
+                }
+
+                if ($coupon->get_usage_limit_per_user() > 0)
+                {
+                    // WooCommerce records a use under the user id when it has one, else under the billing email
+                    $uses = 0;
+
+                    foreach ($coupon->get_used_by() as $usedBy)
+                    {
+                        if (($userId > 0 && (string) $usedBy === (string) $userId) || ($email !== '' && strtolower((string) $usedBy) === $email))
+                        {
+                            $uses++;
+                        }
+                    }
+
+                    if ($uses >= $coupon->get_usage_limit_per_user())
+                    {
+                        return "coupon $code has reached its usage limit for this customer";
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        // Balance of a usable gift card in store currency, else null. Same plugin precedence and rules as giftcard/apply.
+        protected function giftCardBalance($code)
+        {
+            global $wpdb;
+
+            if (is_plugin_active('yith-woocommerce-gift-cards/init.php'))
+            {
+                $card = new YITH_YWGC_Gift_Card(array('gift_card_number' => $code));
+
+                // Current YITH only finds published cards; the trash check covers older versions
+                if ($card->exists() === false || get_post_status($card->ID) === 'trash')
+                {
+                    return null;
+                }
+
+                return $card->get_balance();
+            }
+
+            if (is_plugin_active('pw-woocommerce-gift-cards/pw-gift-cards.php'))
+            {
+                $card = $wpdb->get_row($wpdb->prepare("SELECT * FROM `{$wpdb->pimwick_gift_card}` WHERE `number` = %s AND `active` = %s", $code, 1));
+
+                if ($card === null)
+                {
+                    return null;
+                }
+
+                return $wpdb->get_var($wpdb->prepare("SELECT SUM(amount) FROM {$wpdb->pimwick_gift_card_activity} WHERE pimwick_gift_card_id = %d", $card->pimwick_gift_card_id));
+            }
+
+            return null;
+        }
+
+        // Balance in store currency; amount in paise
+        protected function isBalanceInsufficient($balance, $paise)
+        {
+            return is_numeric($balance) === false || (int) round((float) $balance * 100) < (int) $paise;
+        }
+
+        /**
+         * Move the money and status of a just-blocked gift card order. True when it ends cancelled
+         * (refunded or nothing to refund), false when it is left for the merchant to review.
+         */
+        protected function settleBlockedGiftCardOrder($order, $payment)
+        {
+            $orderId   = $order->get_id();
+            $paymentId = $payment['id'];
+
+            if ($order->has_status(array('pending', 'failed', 'cancelled', 'checkout-draft', 'draft')) === false)
+            {
+                // Completed by a parallel request (lock-held path): stop shipping, no refund. Other statuses: leave as is.
+                $note = "Order status is '{$order->get_status()}'. Do not ship it; review payment $paymentId and the gift card.";
+
+                if ($order->has_status(array('processing', 'completed')))
+                {
+                    $order->update_status('on-hold', $note);
+                }
+                else
+                {
+                    $order->add_order_note($note);
+                }
+
+                return false;
+            }
+
+            // Paise actually held by Razorpay for this payment (already reflects offers, coupons, shipping, tax, COD fee)
+            $refundable = (int) $payment['amount'] - (int) ($payment['amount_refunded'] ?? 0);
+
+            if ($payment['method'] === 'cod')
+            {
+                $note = 'Cash on delivery: nothing to refund.';
+            }
+            else if ($payment['status'] === 'authorized' && $this->getSetting('payment_action') === self::AUTHORIZE)
+            {
+                $note = "Payment $paymentId is only authorized: do not capture it.";
+            }
+            else if ($refundable <= 0)
+            {
+                $note = "Payment $paymentId is already refunded.";
+            }
+            else
+            {
+                try
+                {
+                    $refund = $payment->refund(array(
+                        'amount' => $refundable,
+                        'notes'  => array(
+                            'reason'              => $this->isCouponBlock($order) ? 'Coupon usage limit reached' : 'Gift card balance insufficient',
+                            'order_id'            => $orderId,
+                            'refund_from_website' => true,
+                            'source'              => 'woocommerce',
+                        ),
+                    ));
+
+                    $note = "Payment $paymentId refunded (Refund Id: {$refund->id}).";
+                }
+                catch (Throwable $e)
+                {
+                    rzpLogError("Gift card refund failed for orderId: $orderId payment: $paymentId: " . $e->getMessage());
+
+                    // Note and hold first: on-hold hooks run before WC's own transition note (and drafts get none),
+                    // and the telemetry call below is synchronous and slow, so the request may not survive it
+                    $order->add_order_note("Automatic refund of payment $paymentId failed: " . $e->getMessage() . ' Refund it from the Razorpay Dashboard if it has not already been refunded.');
+                    $order->update_status('on-hold');
+                    $this->newTrackPluginInstrumentation()->rzpTrackDataLake('razorpay.refund.with.giftcard.failed', array('error' => $e->getMessage()));
+
+                    return false;
+                }
+            }
+
+            // update_status() only adds its note on a status change, and the order may already be cancelled
+            $order->add_order_note($note);
+            $order->update_status('cancelled');
+
+            return true;
+        }
+
+        /**
+         * Stop a gift card order that failed the re-check. The flag is written first, so nothing can complete
+         * the order even if a later step dies. Browser callback: notice + cart redirect + exit; otherwise returns.
+         */
+        protected function blockGiftCardOrder($orderId, $payment, $failure, $paymentId = null)
+        {
+            $order     = wc_get_order($orderId);
+            $paymentId = $payment === null ? $paymentId : $payment['id'];
+
+            if ($this->isGiftCardOrderBlocked($order))
+            {
+                // A concurrent run already blocked it and handles the money: act once only
+                $note = "Gift card check failed again for payment $paymentId; the order was already blocked, no action taken.";
+
+                if ($order->has_status(array('pending', 'failed', 'checkout-draft', 'draft')))
+                {
+                    // The other run may still be refunding, or may have died before it could
+                    $note .= " If the order stays '{$order->get_status()}', check in the Razorpay Dashboard that payment $paymentId was refunded.";
+                }
+
+                $order->add_order_note($note);
+
+                rzpLogInfo("Gift card order already blocked, orderId: $orderId, payment: $paymentId");
+            }
+            else
+            {
+                $order->update_meta_data(self::GIFTCARD_BLOCKED_META, $failure);
+                $order->add_order_note((strpos($failure, 'coupon ') === 0 ? 'Coupon' : 'Gift card') . " check after payment failed: $failure. Order blocked.");
+                $order->save();
+
+                if ($payment === null)
+                {
+                    // Payment details unavailable: nothing can be refunded here, so hold the order for the merchant
+                    $order->add_order_note("Payment $paymentId could not be fetched from Razorpay, so it was not refunded. Refund it from the Razorpay Dashboard.");
+                    $order->update_status('on-hold');
+                }
+                else
+                {
+                    $this->settleBlockedGiftCardOrder($order, $payment);
+                }
+
+                rzpLogInfo("Gift card order blocked, orderId: $orderId, payment: $paymentId, reason: $failure");
+            }
+
+            // Only the browser callback has a shopper session to show a notice and redirect
+            if (doing_action('woocommerce_api_' . $this->id))
+            {
+                $this->redirectBlockedGiftCardShopper($order);
+            }
+        }
+
+        /**
+         * Browser callback for a blocked gift card order: tell the shopper and send them to the cart, never to the
+         * thank-you page. Cancelled means the payment was settled (refunded, or nothing to refund); otherwise the
+         * merchant has to review it.
+         */
+        protected function redirectBlockedGiftCardShopper($order)
+        {
+            $message = $order->has_status('cancelled')
+                ? 'Your gift card balance was insufficient, so your order could not be placed. Any amount charged will be refunded.'
+                : 'There is a problem with the gift card on your order. The store will contact you.';
+
+            if ($this->isCouponBlock($order))
+            {
+                $message = $order->has_status('cancelled')
+                    ? 'The coupon on your order is no longer available, so your order could not be placed. Any amount charged will be refunded.'
+                    : 'There is a problem with the coupon on your order. The store will contact you.';
+            }
+
+            $this->add_notice($message, 'error');
+            wp_redirect(wc_get_cart_url());
+            exit;
+        }
+
         public function handlePromotions($razorpayData, $order, $orderId, $razorpayPaymentId)
         {
             global $woocommerce;
@@ -2631,6 +3531,12 @@ EOT;
             foreach($razorpayData['promotions'] as $promotion)
             {
                 $rzpGiftAndCouponAmount += $promotion['value'];
+
+                // PLUG-04: from here a balance may be debited, so a later failure in updateOrder no longer blocks the order
+                if (in_array($promotion['type'], array('gift_card', 'terra_wallet'), true))
+                {
+                    $this->giftCardDebitStartedOrderId = (int) $orderId;
+                }
 
                 if($promotion['type'] == 'gift_card'){
 
@@ -3383,6 +4289,8 @@ EOT;
 
         global $wpdb;
         rzpLogInfo("Running webhook cron.");
+
+        WC_Razorpay::deleteExpiredLocks();
 
         try
         {

@@ -7,6 +7,9 @@ const RAZORPAY_SIGNATURE             = 'razorpay_signature';
 const RAZORPAY_OFFER                 = 'razorpay_offer';
 
 function prepayCODOrder(WP_REST_Request $request): WP_REST_Response {
+    $wcRazorpay = null;
+    $orderLock  = null;
+
     try
     {
         $payload = $request->get_params();
@@ -69,6 +72,12 @@ function prepayCODOrder(WP_REST_Request $request): WP_REST_Response {
 
         try
         {
+            // With a blank key secret the HMAC key is empty, so anyone can compute a signature that verifies
+            if (empty($wcRazorpay->getSetting('key_secret')))
+            {
+                throw new Exception('Razorpay key secret is not configured');
+            }
+
             $api = $wcRazorpay->getRazorpayApiInstance();
             $api->utility->verifyPaymentSignature($attributes);
         }
@@ -77,9 +86,35 @@ function prepayCODOrder(WP_REST_Request $request): WP_REST_Response {
             return new WP_REST_Response(["code" => 'woocommerce_order_payment_signature_verfication_failed'], 400);
         }
 
+        // Same re-check as the callback: a valid signature can be replayed after the payment was refunded
+        if ($wcRazorpay->isPaymentRefundedOrFailed($razorpayPaymentId))
+        {
+            return new WP_REST_Response(['code' => 'razorpay_payment_refunded_or_failed'], 400);
+        }
+
         if ('on-hold' != $order->get_status())
         {
             return new WP_REST_Response(['code' => 'woocommerce_order_not_in_on_hold_status'], 400);
+        }
+
+        // PLUG-04: an order blocked by the gift card check must not be paid and completed through prepay
+        if ($wcRazorpay->isGiftCardOrderBlocked($order))
+        {
+            return new WP_REST_Response(['code' => 'woocommerce_order_gift_card_blocked'], 400);
+        }
+
+        // Same lock as the callback and the webhook, so two prepay calls cannot both complete the order
+        if ($wcRazorpay->acquireLock('order_' . $order->get_id()) === false)
+        {
+            return new WP_REST_Response(['code' => 'woocommerce_order_under_process'], 409);
+        }
+
+        $orderLock = 'order_' . $order->get_id();
+
+        // The run that held the lock before this one may have completed the order already
+        if ($wcRazorpay->isOrderPaidInDatabase($order->get_id()))
+        {
+            return new WP_REST_Response(['code' => 'order_already_paid'], 400);
         }
 
         $order->set_status('pending');
@@ -140,6 +175,13 @@ function prepayCODOrder(WP_REST_Request $request): WP_REST_Response {
         rzpLogError(json_encode($properties));
 
         return new WP_REST_Response(['message' => "woocommerce server error : " . $e->getMessage()], 500);
+    }
+    finally
+    {
+        if ($orderLock !== null)
+        {
+            $wcRazorpay->releaseLock($orderLock);
+        }
     }
 }
 
