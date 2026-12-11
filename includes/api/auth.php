@@ -7,12 +7,6 @@
 require_once __DIR__ . '/../../razorpay-sdk/Razorpay.php';
 use Razorpay\Api\Errors;
 
-// Still open: only giftcard/apply uses this until its HMAC guard ships (ISS-1545016).
-function checkAuthCredentials()
-{
-    return true;
-}
-
 /**
  * Guard for the 1CC routes the shopper's browser calls. The page hands out this nonce in
  * rzp1ccCheckoutData, so it stops requests forged from another site, not a scripted caller.
@@ -87,6 +81,20 @@ function checkHmacSignature($request)
 	{
 		rzpLogError('1cc_hmac_auth_failed: SIGNATURE_INVALID');
 		return new WP_Error('rest_forbidden', __('Invalid signature'), array('status' => 403));
+	}
+
+	// The signature covers the body only, and handlers read get_params(), which also merges the URL
+	// query and $_POST. Drop those, or a replayed signed body can carry unsigned values in the URL.
+	if ($request instanceof WP_REST_Request)
+	{
+		$request->set_query_params(array());
+
+		$contentType = $request->get_content_type();
+		// A urlencoded $_POST is parsed from the signed bytes; any other (multipart) is not.
+		if (empty($contentType) || $contentType['value'] !== 'application/x-www-form-urlencoded')
+		{
+			$request->set_body_params(array());
+		}
 	}
 
 	return true;
