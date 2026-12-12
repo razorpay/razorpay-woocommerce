@@ -38,7 +38,7 @@ function createWcOrder(WP_REST_Request $request)
         $logObj['params'] = $params;
 
         // fetching wp_woocommerce_session_ from cookies
-        $sessionVal = array_filter($params['cookies'], function($key) {
+        $sessionVal = array_filter($_COOKIE, function($key) {
             return strpos($key, 'wp_woocommerce_session_') === 0;
         }, ARRAY_FILTER_USE_KEY);
 
@@ -368,7 +368,7 @@ function updateOrderStatus($orderId, $orderStatus)
 function wooSaveCheckoutUTMFields($order, $params)
 {
     $pysData                = [];
-    $cookieData             = $params['cookies'];
+    $cookieData             = $_COOKIE;
     $getQuery               = $params['requestData'];
     $browserTime            = $params['dateTime'];
     $pysData['pys_landing'] = isset($cookieData['pys_landing_page']) ? ($cookieData['pys_landing_page']) : "";
