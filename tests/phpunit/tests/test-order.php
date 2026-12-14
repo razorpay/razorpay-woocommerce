@@ -34,6 +34,31 @@ class Test_Order extends WP_UnitTestCase
         $this->assertSame('Authentication failed', $response->get_data()['message']);
     }
 
+    public function testOrderCreateKeepsCookiesPostedByCachedPagesOutOfTheLog()
+    {
+        update_option('woocommerce_razorpay_settings', array('enable_1cc_debug_mode' => 'yes'));
+        $logged  = array();
+        $capture = function ($message) use (&$logged) {
+            $logged[] = $message;
+            return null;
+        };
+        add_filter('woocommerce_logger_log_message', $capture);
+
+        $request = new WP_REST_Request('POST', '/1cc/v1/order/create');
+        $request->set_header('Content-Type', 'application/json');
+        $request->set_body(json_encode(array(
+            'siteurl' => 'https://shop.test',
+            'cookies' => array('wordpress_logged_in_abc' => 'admin-session'),
+        )));
+
+        createWcOrder($request);
+        remove_filter('woocommerce_logger_log_message', $capture);
+
+        $log = implode("\n", $logged);
+        $this->assertStringContainsString('shop.test', $log);
+        $this->assertStringNotContainsString('admin-session', $log);
+    }
+
     public function testUtmFieldsComeFromTheBrowserCookiesNotTheBody()
     {
         $_COOKIE = array('pys_utm_source' => 'newsletter');
