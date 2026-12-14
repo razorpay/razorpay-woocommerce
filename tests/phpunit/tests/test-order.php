@@ -28,20 +28,22 @@ class Test_Order extends WP_UnitTestCase
     {
         $_COOKIE = array('wp_woocommerce_session_abc' => 'session');
 
-        $log = $this->logOfOrderCreate(array('siteurl' => 'https://shop.test'));
+        $out = Util::logAndSentOf('createWcOrder', array('siteurl' => 'https://shop.test'));
 
-        $this->assertStringContainsString('Cart cannot be empty', $log);
+        $this->assertStringContainsString('Cart cannot be empty', $out['log']);
     }
 
-    public function testOrderCreateKeepsCookiesPostedByCachedPagesOutOfTheLog()
+    public function testOrderCreateKeepsCookiesPostedByCachedPagesOutOfTheLogAndDataLake()
     {
-        $log = $this->logOfOrderCreate(array(
+        $out = Util::logAndSentOf('createWcOrder', array(
             'siteurl' => 'https://shop.test',
             'cookies' => array('wordpress_logged_in_abc' => 'admin-session'),
         ));
 
-        $this->assertStringContainsString('shop.test', $log);
-        $this->assertStringNotContainsString('admin-session', $log);
+        $this->assertStringContainsString('shop.test', $out['log']);
+        $this->assertStringNotContainsString('admin-session', $out['log']);
+        $this->assertStringContainsString('shop.test', $out['sent']);
+        $this->assertStringNotContainsString('admin-session', $out['sent']);
     }
 
     public function testUtmFieldsComeFromTheBrowserCookiesNotTheBody()
@@ -64,25 +66,5 @@ class Test_Order extends WP_UnitTestCase
 
         $pysData = wc_get_order($order->get_id())->get_meta('pys_enrich_data');
         $this->assertStringContainsString('utm_source:newsletter|', $pysData['pys_utm']);
-    }
-
-    private function logOfOrderCreate(array $body)
-    {
-        update_option('woocommerce_razorpay_settings', array('enable_1cc_debug_mode' => 'yes'));
-        $logged  = array();
-        $capture = function ($message) use (&$logged) {
-            $logged[] = $message;
-            return null;
-        };
-        add_filter('woocommerce_logger_log_message', $capture);
-
-        $request = new WP_REST_Request('POST', '/1cc/v1/order/create');
-        $request->set_header('Content-Type', 'application/json');
-        $request->set_body(json_encode($body));
-
-        createWcOrder($request);
-        remove_filter('woocommerce_logger_log_message', $capture);
-
-        return implode("\n", $logged);
     }
 }
