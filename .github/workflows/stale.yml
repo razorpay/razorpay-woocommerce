@@ -10,4 +10,3 @@ on:
 jobs:
   stale:
     uses: razorpay/actions/.github/workflows/pr-manager.yaml@master
-    secrets: inherit

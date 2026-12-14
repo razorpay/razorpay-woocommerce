@@ -156,6 +156,21 @@ function initCustomerSessionAndCart()
     initCartCommon();
 }
 
+/**
+ * Params of a 1cc route the store page calls. Pages cached before the cookie field left rzp1ccCheckoutData
+ * still post the shopper's cookies; they are dropped here, so they are never used, logged or tracked.
+ *
+ * @param WP_REST_Request $request
+ * @return array
+ */
+function rzp1ccPageRequestParams(WP_REST_Request $request)
+{
+    $params = $request->get_params();
+    unset($params['cookies']);
+
+    return $params;
+}
+
 function initCartCommon()
 {
     if (defined('WC_ABSPATH')) {
@@ -266,6 +281,13 @@ function addMagicCheckoutSettingFields(&$defaultFormFields)
             'description' => 'Allow customers to create store Account',
             'label'      =>  __('Allow customers to create store Account'),
             'default' => 'No',
+        ),
+        'giftcard_balance_guard'        => array(
+            'title'       => __('Gift card balance check'),
+            'type'        => 'checkbox',
+            'description' => 'Re-checks gift card balances after payment. If a card can no longer cover the order, the order is not completed and the payment is refunded. Keep this enabled; turn it off only if Razorpay support asks you to.',
+            'label'       => __('Check gift card balance after payment'),
+            'default'     => 'yes',
         ),
     );
 
