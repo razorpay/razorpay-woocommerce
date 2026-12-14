@@ -14,7 +14,7 @@ function fetchCartData(WP_REST_Request $request)
         rzpLogInfo("fetchCartData");
         global $woocommerce;
 
-        $params = $request->get_params();
+        $params = rzp1ccPageRequestParams($request);
         $logObj = ['api' => 'fetchCartData', 'params' => $params];
 
         //Abandoment cart plugin decode the coupon code from token
@@ -72,7 +72,7 @@ function createCartData(WP_REST_Request $request)
     {
         rzpLogInfo("createCartData");
         global $woocommerce;
-        $params = $request->get_params();
+        $params = rzp1ccPageRequestParams($request);
         $logObj = ['api' => 'createCartData', 'params' => $params];
 
         $couponCode = null;
