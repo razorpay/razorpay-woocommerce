@@ -3,7 +3,7 @@ Contributors: razorpay
 Tags: razorpay, payments, india, woocommerce, curlec, malaysia, ecommerce, international, cross border
 Requires at least: 3.9.2
 Tested up to: 7.1.0
-Stable tag: 4.8.10
+Stable tag: 4.9.0
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
@@ -68,6 +68,12 @@ Razorpay is available for Store Owners and Merchants in
 * Switches from WooCommerce side currency conversion to Razorpay's native multi currency support.
 
 == Changelog ==
+
+= 4.9.0 =
+* Security: an order can no longer be marked paid by a fake or repeated payment confirmation, or by a refund or COD notification that belongs to another order. Prepay COD orders get the same protection.
+* Security: closed a gap in the Route module, on the hosted checkout page, and on stores that had left the webhook secret empty.
+* Fixed the same coupon or gift card paying for two Magic Checkout orders, and the discount staying on an order after the coupon was removed.
+* Fixed payments made with a Razorpay offer being treated as unpaid.
 
 = 4.8.10 =
 * Fixed gift card double spend in Magic Checkout: gift card balances are re-checked after payment, and an order whose gift card no longer covers the applied amount is refunded and cancelled instead of completed. Controlled by the new "Gift card balance check" setting (on by default).
