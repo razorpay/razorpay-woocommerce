@@ -33,6 +33,8 @@ function createWcOrder(WP_REST_Request $request)
         rzpLogInfo("createWcOrder");
         global $woocommerce;
         $params           = $request->get_params();
+        // Pages cached before the cookie field left the page data still post the shopper's cookies.
+        unset($params['cookies']);
         $logObj           = array();
         $logObj['api']    = 'createWcOrder';
         $logObj['params'] = $params;
