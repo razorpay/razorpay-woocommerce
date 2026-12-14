@@ -4441,7 +4441,6 @@ function enqueueScriptsFor1cc()
       'nonce' => wp_create_nonce("wp_rest"),
       'siteurl' => $siteurl,
       'blogname' => get_bloginfo('name'),
-      'cookies' => $_COOKIE,
       'requestData' => $_REQUEST,
       'version' => $pluginData['Version'],
     ) );
