@@ -52,6 +52,25 @@ function saveCartAbandonmentData(WP_REST_Request $request)
 
             $order = wc_get_order($wcOrderId);
 
+            // Bind the request to the caller before mutating the derived order. The receipt is
+            // taken from the caller-supplied Razorpay order id, so it proves nothing on its own;
+            // the only trustworthy association is the Razorpay order id stored on the WC order at
+            // 1CC order creation. Without this, an unauthenticated caller naming another shopper's
+            // Razorpay order id can flip that order to pending, overwrite its address and reassign
+            // its customer (ISS-3965536, STRIX-14016, WPScan #45854).
+            $verifiedRzpOrderId = rzp1ccGetVerifiedRazorpayOrderId($wcOrderId, $rzpOrderId);
+            if (is_wp_error($verifiedRzpOrderId)) {
+                $response['status']  = false;
+                $response['message'] = $verifiedRzpOrderId->get_error_message();
+                $statusCode          = 403;
+
+                $logObj['response']    = $response;
+                $logObj['status_code'] = $statusCode;
+                rzpLogError(wp_json_encode($logObj));
+
+                return new WP_REST_Response($response, $statusCode);
+            }
+
             $orderStatus = $order->get_status();
 
 
