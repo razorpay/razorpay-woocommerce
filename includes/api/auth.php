@@ -134,4 +134,41 @@ function rzp1ccGetVerifiedRazorpayOrderId($orderId, $rzpOrderId)
 	return $storedRazorpayOrderId;
 }
 
+/**
+ * Whether the caller's WooCommerce session created WC order $orderId. POST /1cc/v1/order/create stores
+ * RZP_1CC_CART_HASH . "<cookie>_<cart hash>" => order id in the shopper's session (includes/api/order.php),
+ * and the session comes from the caller's cookie, so a caller who only knows an order or Razorpay order id
+ * cannot claim it. Every key is scanned, not only the one for the current cart, so editing the cart after
+ * checkout opened does not lock the shopper out of their own order.
+ *
+ * @param int|string $orderId
+ * @return bool
+ */
+function rzp1ccSessionOwnsOrder($orderId)
+{
+	if (empty($orderId))
+	{
+		return false;
+	}
+
+	initCartCommon();
+
+	$session = WC()->session;
+	if (empty($session) || method_exists($session, 'get_session_data') === false)
+	{
+		return false;
+	}
+
+	foreach ((array) $session->get_session_data() as $key => $value)
+	{
+		if (strpos((string) $key, RZP_1CC_CART_HASH) === 0 &&
+			(string) absint(maybe_unserialize($value)) === (string) absint($orderId))
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
 ?>

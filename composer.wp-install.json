@@ -26,7 +26,8 @@
             },
             "PKSA-5c3v-z6jw-1fgc":"Vulnerability does not affect our specific usage.",
             "PKSA-m2w3-cj2r-6yn5":"Vulnerability does not affect our specific usage.",
-            "PKSA-drmm-wx7b-585f":"Vulnerability does not affect our specific usage."
+            "PKSA-drmm-wx7b-585f":"Vulnerability does not affect our specific usage.",
+            "PKSA-34nn-8jjm-w4x3":"composer/installers 1.x is only used to place WooCommerce into the throwaway WordPress the PHPUnit job installs; it is not shipped in the plugin. Without this every Run tests job fails at wp-install."
 
         }
     }
