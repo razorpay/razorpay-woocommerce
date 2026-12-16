@@ -39,16 +39,26 @@ class Test_RzpRoute extends WP_UnitTestCase
 { 
     private $instance;
     private $api;
+    private $serverBackup;
 
     public function setup(): void
     {
         parent::setup();
+        $this->serverBackup = $_SERVER;
         $this->instance = Mockery::mock('RZP_Route')->makePartial()->shouldAllowMockingProtectedMethods();
 
         $_POST = array();
         $_REQUEST = array();
         $_GET = array();
         $_SERVER = array();
+    }
+
+    // These tests empty $_SERVER. Left that way, WordPress core's _wp_cron() reads a missing
+    // REQUEST_URI at shutdown and the PHPUnit process dies after the suite has passed.
+    public function tearDown(): void
+    {
+        $_SERVER = $this->serverBackup;
+        parent::tearDown();
     }
     
     public function testaddRouteModuleSettingFields()
