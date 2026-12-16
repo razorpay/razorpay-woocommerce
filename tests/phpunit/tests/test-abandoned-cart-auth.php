@@ -9,9 +9,11 @@
  * caller-supplied order id, so it binds nothing. Before the fix, an unauthenticated caller naming
  * another shopper's Razorpay order id could drive those writes against a victim's order.
  *
- * The route is now bound to the caller the same way the sibling routes are: after the WC order is
- * resolved, rzp1ccGetVerifiedRazorpayOrderId() checks the caller-supplied Razorpay order id against
- * the one stored on the WC order at 1CC order creation, and the handler returns 403 on a mismatch.
+ * The route is now bound to the caller's WooCommerce session: rzp1ccSessionOwnsOrder() requires the
+ * association POST /1cc/v1/order/create leaves in the shopper's session, and the handler returns 403
+ * without it. rzp1ccGetVerifiedRazorpayOrderId() still checks the Razorpay order id stored on the WC
+ * order, but on its own it binds nothing here: the WC order is resolved from the caller's id, so an
+ * attacker holding the victim's Razorpay order id passes it.
  *
  * These tests drive the real route. The Razorpay SDK's order->fetch() is answered without a network
  * by Rzp_Test_Razorpay_Transport (defined in test-callback-finalisation.php), which returns a canned
@@ -25,11 +27,29 @@ class Test_Abandoned_Cart_Auth extends WP_UnitTestCase
         // The abandoned-cart route is guarded by the wp_rest nonce, not HMAC; a signed-in
         // request carrying a valid nonce passes the permission_callback and reaches the handler.
         wp_set_current_user(1);
+
+        // The test install runs WooCommerce 3.x, which predates the checkout-draft status that
+        // order/create uses on current stores. Without it set_status() silently stores "pending",
+        // and the status assertions below would prove nothing.
+        add_filter('wc_order_statuses', array($this, 'addCheckoutDraftStatus'));
+
+        // Each test starts from a fresh, empty WooCommerce session, so no order association leaks
+        // between tests. It stays set at shutdown, when WooCommerce saves the session customer.
+        WC()->session = new WC_Session_Handler();
+        WC()->session->init();
+    }
+
+    public function addCheckoutDraftStatus($statuses)
+    {
+        $statuses['wc-checkout-draft'] = 'Draft';
+
+        return $statuses;
     }
 
     public function tearDown(): void
     {
         Rzp_Test_Razorpay_Transport::uninstall();
+        remove_filter('wc_order_statuses', array($this, 'addCheckoutDraftStatus'));
         parent::tearDown();
     }
 
@@ -84,6 +104,18 @@ class Test_Abandoned_Cart_Auth extends WP_UnitTestCase
         ));
     }
 
+    /**
+     * Records the association POST /1cc/v1/order/create leaves in the caller's WooCommerce session
+     * (includes/api/order.php: session key RZP_1CC_CART_HASH . "<cookie>_<cart hash>" => WC order id),
+     * and persists it the way WooCommerce does at the end of that request.
+     */
+    private function bindOrderToCurrentSession($wcOrderId, $hash = 'cookiehash_carthash')
+    {
+        initCartCommon();
+        WC()->session->set(RZP_1CC_CART_HASH . $hash, $wcOrderId);
+        WC()->session->save_data();
+    }
+
     private function dispatch($rzpOrderId)
     {
         $request = new WP_REST_Request('POST', '/1cc/v1/abandoned-cart');
@@ -128,11 +160,14 @@ class Test_Abandoned_Cart_Auth extends WP_UnitTestCase
     {
         $orderId = $this->makeDraftOrder('order_VICTIM');
         $this->installRzpOrder($orderId);
+        $this->bindOrderToCurrentSession($orderId);
 
         $response = $this->dispatch('order_VICTIM');
 
         $this->assertNotEquals(403, $response->get_status(),
             'the caller whose stored Razorpay order id matches must pass the ownership check');
+        $this->assertEquals('pending', wc_get_order($orderId)->get_status(),
+            'the owning shopper\'s abandoned-cart call must still move the draft order to pending');
     }
 
     /**
@@ -144,10 +179,68 @@ class Test_Abandoned_Cart_Auth extends WP_UnitTestCase
     {
         $orderId = $this->makeDraftOrder('order_VICTIM');
         $this->installRzpOrder($orderId);
+        $this->bindOrderToCurrentSession($orderId);
 
         $response = $this->dispatch('VICTIM');
 
         $this->assertNotEquals(403, $response->get_status(),
             'an unprefixed id naming the same stored order must not be treated as a mismatch');
+    }
+
+    /**
+     * The STRIX-14016 attack as reported. The attacker sends the victim's real Razorpay order id,
+     * which is exactly what is stored on the victim's WC order, so the stored-id comparison passes.
+     * The attacker's WooCommerce session never created that order, so the route must still refuse
+     * with 403 and leave the order, its address and its customer untouched.
+     *
+     * Red with only rzp1ccGetVerifiedRazorpayOrderId(): that check compares the caller's id with
+     * itself here, because the WC order is resolved from the caller's id via its receipt.
+     */
+    public function testVictimsRazorpayOrderIdFromAnotherSessionIsRejected()
+    {
+        $victimOrderId = $this->makeDraftOrder('order_VICTIM');
+        $this->installRzpOrder($victimOrderId);
+
+        $response = $this->dispatch('order_VICTIM');
+
+        $this->assertEquals(403, $response->get_status(),
+            'knowing the Razorpay order id must not be enough to act on the order');
+
+        $victim = wc_get_order($victimOrderId);
+        $this->assertEquals('checkout-draft', $victim->get_status(),
+            'victim order status must not be flipped to pending');
+        $this->assertNotEquals('Evil Street', $victim->get_address('shipping')['address_1'] ?? '',
+            'victim order shipping address must not be overwritten');
+        $this->assertEquals(0, $victim->get_customer_id(),
+            'victim order must not be reassigned to another customer');
+    }
+
+    /**
+     * A session that created some other 1CC order does not own this one.
+     */
+    public function testSessionBoundToADifferentOrderIsRejected()
+    {
+        $victimOrderId = $this->makeDraftOrder('order_VICTIM');
+        $ownOrderId    = $this->makeDraftOrder('order_OWN');
+        $this->installRzpOrder($victimOrderId);
+        $this->bindOrderToCurrentSession($ownOrderId);
+
+        $response = $this->dispatch('order_VICTIM');
+
+        $this->assertEquals(403, $response->get_status());
+        $this->assertEquals('checkout-draft', wc_get_order($victimOrderId)->get_status());
+    }
+
+    /**
+     * A Razorpay order without a receipt names no WC order, so nothing can be bound and the route
+     * refuses instead of reaching UpdateOrderAddress() with no order.
+     */
+    public function testRazorpayOrderWithoutReceiptIsRejected()
+    {
+        Rzp_Test_Razorpay_Transport::install(array('id' => 'order_NORECEIPT', 'amount' => 100000));
+
+        $response = $this->dispatch('order_NORECEIPT');
+
+        $this->assertEquals(403, $response->get_status());
     }
 }

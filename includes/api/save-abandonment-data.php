@@ -47,37 +47,36 @@ function saveCartAbandonmentData(WP_REST_Request $request)
 
             return new WP_REST_Response($response, $statusCode);
         }
-        if (isset($razorpayData['receipt'])) {
-            $wcOrderId = $razorpayData['receipt'];
+        // Bind the request to the caller before anything below writes: the status flip, the address
+        // overwrite, the customer reassignment and account creation in UpdateOrderAddress(), and the
+        // third-party abandonment records. The order id and its receipt come from the caller, so they
+        // prove nothing; only the caller's own WooCommerce session, which order/create bound to the
+        // order, does (ISS-3965536, STRIX-14016, WPScan #45854).
+        $wcOrderId = isset($razorpayData['receipt']) ? $razorpayData['receipt'] : null;
+        $verifiedRzpOrderId = empty($wcOrderId)
+            ? new WP_Error('invalid_order', 'Invalid order')
+            : rzp1ccGetVerifiedRazorpayOrderId($wcOrderId, $rzpOrderId);
 
-            $order = wc_get_order($wcOrderId);
+        if (is_wp_error($verifiedRzpOrderId) || rzp1ccSessionOwnsOrder($wcOrderId) === false) {
+            $response['status']  = false;
+            $response['message'] = 'Forbidden';
+            $statusCode          = 403;
 
-            // Bind the request to the caller before mutating the derived order. The receipt is
-            // taken from the caller-supplied Razorpay order id, so it proves nothing on its own;
-            // the only trustworthy association is the Razorpay order id stored on the WC order at
-            // 1CC order creation. Without this, an unauthenticated caller naming another shopper's
-            // Razorpay order id can flip that order to pending, overwrite its address and reassign
-            // its customer (ISS-3965536, STRIX-14016, WPScan #45854).
-            $verifiedRzpOrderId = rzp1ccGetVerifiedRazorpayOrderId($wcOrderId, $rzpOrderId);
-            if (is_wp_error($verifiedRzpOrderId)) {
-                $response['status']  = false;
-                $response['message'] = $verifiedRzpOrderId->get_error_message();
-                $statusCode          = 403;
+            $logObj['response']    = $response;
+            $logObj['reason']      = is_wp_error($verifiedRzpOrderId) ? $verifiedRzpOrderId->get_error_code() : 'session_not_bound_to_order';
+            $logObj['status_code'] = $statusCode;
+            rzpLogError(wp_json_encode($logObj));
 
-                $logObj['response']    = $response;
-                $logObj['status_code'] = $statusCode;
-                rzpLogError(wp_json_encode($logObj));
+            return new WP_REST_Response($response, $statusCode);
+        }
 
-                return new WP_REST_Response($response, $statusCode);
-            }
+        $order = wc_get_order($wcOrderId);
 
-            $orderStatus = $order->get_status();
+        $orderStatus = $order->get_status();
 
-
-            if (($orderStatus === 'draft' || $orderStatus ==='checkout-draft') && isset($razorpayData['customer_details']['shipping_address'])) {
-                //Update the order status to wc-pending as we have the customer address info at this point.
-                updateOrderStatus($wcOrderId, 'wc-pending');
-            }
+        if (($orderStatus === 'draft' || $orderStatus ==='checkout-draft') && isset($razorpayData['customer_details']['shipping_address'])) {
+            //Update the order status to wc-pending as we have the customer address info at this point.
+            updateOrderStatus($wcOrderId, 'wc-pending');
         }
 
         $razorpay->UpdateOrderAddress($razorpayData, $order);
