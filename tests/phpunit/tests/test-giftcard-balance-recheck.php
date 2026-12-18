@@ -269,7 +269,8 @@ class Test_GiftCardBalanceRecheck extends WP_UnitTestCase
 
     private function blockFlag($order)
     {
-        $order->update_meta_data(WC_Razorpay::GIFTCARD_BLOCKED_META, 'test');
+        // A representative real block reason (a balance shortfall), so message/reason assertions see a true category
+        $order->update_meta_data(WC_Razorpay::GIFTCARD_BLOCKED_META, 'gift card ending GC1 cannot cover 300');
         $order->save();
     }
 
@@ -732,6 +733,7 @@ class Test_GiftCardBalanceRecheck extends WP_UnitTestCase
         foreach ($cases as $status => $message)
         {
             $order = $this->pendingOrder();
+            $order->update_meta_data(WC_Razorpay::GIFTCARD_BLOCKED_META, 'gift card ending GC1 cannot cover 300'); // a balance block
             $order->update_status($status);
 
             $this->instance->shouldReceive('add_notice')->once()->with($message, 'error');
@@ -1301,6 +1303,56 @@ class Test_GiftCardBalanceRecheck extends WP_UnitTestCase
         $this->callProtected('blockGiftCardOrder', array($order->get_id(), $payment, 'gift card ending GC1 cannot cover 300'));
 
         $this->assertSame('Gift card balance insufficient', $payment->refunds[0]['notes']['reason']);
+    }
+
+    // Blocks that are not balance, coupon or lock (Terra Wallet, order-update error) must NOT be reported as a
+    // balance shortfall on the refund — they get a neutral reason
+    public function testOtherBlocksDoNotReportABalanceShortfall()
+    {
+        $cases = array(
+            'Terra Wallet balance cannot cover 500',
+            'Terra Wallet plugin is not active',
+            'order update failed before any gift card or wallet debit: email rejected',
+            'gift card check error: plugin fatal',
+        );
+
+        foreach ($cases as $reason)
+        {
+            $order   = $this->pendingOrder();
+            $payment = $this->payment('card', 30000);
+
+            $this->callProtected('blockGiftCardOrder', array($order->get_id(), $payment, $reason));
+
+            $this->assertSame('Promotion could not be applied', $payment->refunds[0]['notes']['reason'], $reason);
+            $this->assertEquals('other', $this->callProtected('blockCategory', array(wc_get_order($order->get_id()))), $reason);
+        }
+    }
+
+    // The shopper message for an 'other' block does not claim an insufficient gift-card balance either
+    public function testOtherBlockShopperMessageIsNeutral()
+    {
+        add_filter('wp_redirect', function ($location)
+        {
+            throw new RuntimeException('redirect:' . $location);
+        });
+
+        $order = $this->pendingOrder();
+        $order->update_meta_data(WC_Razorpay::GIFTCARD_BLOCKED_META, 'Terra Wallet balance cannot cover 500');
+        $order->save();
+        $order->update_status('cancelled');
+
+        $this->instance->shouldReceive('add_notice')->once()
+            ->with('Your order could not be placed. Any amount charged will be refunded.', 'error');
+
+        try
+        {
+            $this->callProtected('redirectBlockedGiftCardShopper', array(wc_get_order($order->get_id())));
+            $this->fail('expected a redirect');
+        }
+        catch (RuntimeException $e)
+        {
+            $this->assertEquals('redirect:' . wc_get_cart_url(), $e->getMessage());
+        }
     }
 
     // The shopper is told the card was in use (and to retry), not that their balance was insufficient

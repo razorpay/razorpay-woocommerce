@@ -3131,6 +3131,10 @@ EOT;
         // not the problem). Written into the block meta and matched back out to word the refund and shopper messages.
         const GIFTCARD_LOCK_FAILURE = 'could not be locked for exclusive use';
 
+        // Phrase in a gift-card balance-shortfall reason (giftCardPromotionFailure). Used to tell a genuine balance
+        // block apart from the other causes, which must not be reported to the shopper or Razorpay as a balance problem.
+        const GIFTCARD_BALANCE_FAILURE = 'cannot cover';
+
         // Order id whose gift card promotions this request checked; used by the pre-completion re-check
         protected $giftCardCheckedOrderId = null;
 
@@ -3162,21 +3166,58 @@ EOT;
             return strpos((string) $order->get_meta(self::GIFTCARD_BLOCKED_META), 'coupon ') === 0;
         }
 
-        // Reason recorded on the Razorpay refund, true to why the order was blocked so dashboard reconciliation is not
-        // misled. Lock contention is not a balance problem, so it must not be reported as one.
-        protected function blockRefundReason($order)
+        // A genuine gift-card balance shortfall, told apart from a Terra Wallet shortfall (which also reads "cannot
+        // cover") by the "gift card ending" prefix of the gift-card reason.
+        protected function isBalanceBlock($order)
+        {
+            $reason = (string) $order->get_meta(self::GIFTCARD_BLOCKED_META);
+
+            return strpos($reason, 'gift card ending') === 0 && strpos($reason, self::GIFTCARD_BALANCE_FAILURE) !== false;
+        }
+
+        /**
+         * Which kind of block an order carries, from its reason meta, so the refund note and shopper message state a
+         * true cause. 'other' covers the uncommon blocks (Terra Wallet, a check or order-update error): these must not
+         * be reported as a gift-card balance shortfall. Order matters — the lock reason also starts "gift card ending".
+         */
+        protected function blockCategory($order)
         {
             if ($this->isCouponBlock($order))
             {
-                return 'Coupon usage limit reached';
+                return 'coupon';
             }
 
             if ($this->isLockContentionBlock($order))
             {
-                return 'Gift card locked by another order';
+                return 'lock';
             }
 
-            return 'Gift card balance insufficient';
+            if ($this->isBalanceBlock($order))
+            {
+                return 'balance';
+            }
+
+            return 'other';
+        }
+
+        // Reason recorded on the Razorpay refund, true to why the order was blocked so dashboard reconciliation is not
+        // misled. Only a genuine balance shortfall is reported as one.
+        protected function blockRefundReason($order)
+        {
+            switch ($this->blockCategory($order))
+            {
+                case 'coupon':
+                    return 'Coupon usage limit reached';
+
+                case 'lock':
+                    return 'Gift card locked by another order';
+
+                case 'balance':
+                    return 'Gift card balance insufficient';
+
+                default:
+                    return 'Promotion could not be applied';
+            }
         }
 
         protected function hasGiftCardPromotion($razorpayData)
@@ -3223,7 +3264,7 @@ EOT;
                 if ($this->isBalanceInsufficient($this->giftCardBalance($card['code']), $card['paise']))
                 {
                     // Card codes are bearer values: keep only the last 4 characters in notes and logs
-                    return 'gift card ending ' . substr($card['code'], -4) . ' cannot cover ' . ($card['paise'] / 100);
+                    return 'gift card ending ' . substr($card['code'], -4) . ' ' . self::GIFTCARD_BALANCE_FAILURE . ' ' . ($card['paise'] / 100);
                 }
             }
 
@@ -3697,24 +3738,34 @@ EOT;
          */
         protected function redirectBlockedGiftCardShopper($order)
         {
-            if ($this->isCouponBlock($order))
+            $cancelled = $order->has_status('cancelled');
+
+            switch ($this->blockCategory($order))
             {
-                $message = $order->has_status('cancelled')
-                    ? 'The coupon on your order is no longer available, so your order could not be placed. Any amount charged will be refunded.'
-                    : 'There is a problem with the coupon on your order. The store will contact you.';
-            }
-            else if ($this->isLockContentionBlock($order))
-            {
-                // Transient: the balance was not the problem, so invite a retry rather than claim it was insufficient
-                $message = $order->has_status('cancelled')
-                    ? 'Your gift card was being used by another order, so your order could not be placed. Any amount charged will be refunded. Please try again.'
-                    : 'There is a problem with the gift card on your order. The store will contact you.';
-            }
-            else
-            {
-                $message = $order->has_status('cancelled')
-                    ? 'Your gift card balance was insufficient, so your order could not be placed. Any amount charged will be refunded.'
-                    : 'There is a problem with the gift card on your order. The store will contact you.';
+                case 'coupon':
+                    $message = $cancelled
+                        ? 'The coupon on your order is no longer available, so your order could not be placed. Any amount charged will be refunded.'
+                        : 'There is a problem with the coupon on your order. The store will contact you.';
+                    break;
+
+                case 'lock':
+                    // Transient: the balance was not the problem, so invite a retry rather than claim it was insufficient
+                    $message = $cancelled
+                        ? 'Your gift card was being used by another order, so your order could not be placed. Any amount charged will be refunded. Please try again.'
+                        : 'There is a problem with the gift card on your order. The store will contact you.';
+                    break;
+
+                case 'balance':
+                    $message = $cancelled
+                        ? 'Your gift card balance was insufficient, so your order could not be placed. Any amount charged will be refunded.'
+                        : 'There is a problem with the gift card on your order. The store will contact you.';
+                    break;
+
+                default:
+                    $message = $cancelled
+                        ? 'Your order could not be placed. Any amount charged will be refunded.'
+                        : 'There is a problem with your order. The store will contact you.';
+                    break;
             }
 
             $this->add_notice($message, 'error');
