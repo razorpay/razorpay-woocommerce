@@ -2735,6 +2735,29 @@ EOT;
             unset($this->heldLocks[$name]);
         }
 
+        /**
+         * Whether this request still genuinely owns a lock, read from the database, not from the local record alone.
+         * A lock expires after its TTL and acquireLock lets another request take over an expired row; after that the
+         * local heldLocks entry is stale. The row is still ours only if it carries the exact expiry we wrote (a
+         * takeover rewrites it) and has not itself expired (an expired row can be taken over at any moment).
+         */
+        public function ownsLock($name)
+        {
+            global $wpdb;
+
+            if (isset($this->heldLocks[$name]) === false)
+            {
+                return false;
+            }
+
+            $value = $wpdb->get_var($wpdb->prepare(
+                "SELECT `option_value` FROM `$wpdb->options` WHERE `option_name` = %s",
+                self::LOCK_OPTION_PREFIX . $name
+            ));
+
+            return $value === $this->heldLocks[$name] && (int) $value > time();
+        }
+
         // A request that exits while holding a lock (see updateOrder) leaves its row behind; the webhook cron clears them
         public static function deleteExpiredLocks()
         {
@@ -2848,7 +2871,19 @@ EOT;
 
                 if ($giftCardFailure !== null)
                 {
-                    $this->blockGiftCardOrder($wcOrderId, $api->payment->fetch($razorpayPaymentId), $giftCardFailure);
+                    // If the payment cannot be fetched (Razorpay 5xx/timeout) the order is still blocked, then
+                    // flagged for a manual refund. Throwing here would let the order be completed without a refund.
+                    try
+                    {
+                        $payment = $api->payment->fetch($razorpayPaymentId);
+                    }
+                    catch (Throwable $e)
+                    {
+                        rzpLogError("Payment $razorpayPaymentId fetch failed while blocking orderId: $wcOrderId: " . $e->getMessage());
+                        $payment = null;
+                    }
+
+                    $this->blockGiftCardOrder($wcOrderId, $payment, $giftCardFailure, $razorpayPaymentId);
 
                     return false;
                 }
@@ -3172,11 +3207,12 @@ EOT;
         }
 
         /**
-         * The masked identifier of the first gift card in the order whose exclusive lock this request does not hold,
-         * or null when every gift card is locked. claimPromotionLocks gives up waiting after PROMOTION_LOCK_WAIT and
-         * lets the order continue unlocked; for a gift card (real money, debited below) that is not safe, because a
-         * concurrent order could debit the same balance between the balance check and the debit. Such a card is
-         * blocked instead. Coupons keep the continue-without-lock behaviour: over-use is caught by the usage re-check.
+         * The masked identifier of the first gift card in the order whose exclusive lock this request does not still
+         * own (verified against the database, see ownsLock), or null when every gift card is locked. claimPromotionLocks
+         * gives up waiting after PROMOTION_LOCK_WAIT and lets the order continue unlocked, and a lock can expire and be
+         * taken over mid-request; for a gift card (real money, debited below) neither is safe, because a concurrent
+         * order could debit the same balance. Such a card is blocked instead. Coupons keep the continue-without-lock
+         * behaviour: over-use is caught by the usage re-check.
          */
         protected function unlockedGiftCard($razorpayData)
         {
@@ -3197,7 +3233,9 @@ EOT;
                     continue;
                 }
 
-                if (isset($this->heldLocks[$this->giftCardLockName($code)]) === false)
+                // Verified against the database, not the local record: a lock that expired and was taken over by
+                // another order no longer protects this debit, even though our stale heldLocks entry still names it.
+                if ($this->ownsLock($this->giftCardLockName($code)) === false)
                 {
                     // Card codes are bearer values: keep only the last 4 characters in notes and logs
                     return 'gift card ending ' . substr($code, -4) . ' could not be locked for exclusive use';

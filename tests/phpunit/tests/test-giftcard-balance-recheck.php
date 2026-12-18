@@ -1109,6 +1109,59 @@ class Test_GiftCardBalanceRecheck extends WP_UnitTestCase
         $this->assertStringContainsString('GC1', $reason);
     }
 
+    // --------------------------------------- ownsLock: database-verified ownership
+
+    // A lock that expired and was taken over by another order must not pass: the row now carries a different expiry
+    // than this request stored, so the stale local record no longer means we own it.
+    public function testTakenOverLockNoLongerPasses()
+    {
+        $lockName = $this->callProtected('giftCardLockName', array('GC1'));
+        $this->assertTrue($this->instance->acquireLock($lockName));
+
+        $data = array('promotions' => array($this->giftCard('GC1', 100)));
+        $this->assertNull($this->callProtected('unlockedGiftCard', array($data)), 'owned');
+
+        // Another request takes the lock over: the row now holds a different (future) expiry
+        global $wpdb;
+        $wpdb->update($wpdb->options, array('option_value' => (string) (time() + 999)), array('option_name' => 'rzp_wc_lock_' . $lockName));
+
+        $reason = $this->callProtected('unlockedGiftCard', array($data));
+        $this->assertNotNull($reason, 'taken over');
+        $this->assertStringContainsString('could not be locked', $reason);
+    }
+
+    // A lock whose own expiry has passed must not pass: an expired row can be taken over at any moment, so it is
+    // not safe to debit under it even though no one has taken it yet.
+    public function testExpiredLockNoLongerPasses()
+    {
+        $lockName = $this->callProtected('giftCardLockName', array('GC1'));
+        $this->assertTrue($this->instance->acquireLock($lockName));
+
+        global $wpdb;
+        $expired = (string) (time() - 1);
+        $wpdb->update($wpdb->options, array('option_value' => $expired), array('option_name' => 'rzp_wc_lock_' . $lockName));
+        // Match our stored copy to the expired value, so this is our-own-expired, not a takeover
+        $held = new ReflectionProperty('WC_Razorpay', 'heldLocks');
+        $held->setAccessible(true);
+        $held->setValue($this->instance, array($lockName => $expired));
+
+        $this->assertFalse($this->instance->ownsLock($lockName));
+        $this->assertNotNull($this->callProtected('unlockedGiftCard', array(array('promotions' => array($this->giftCard('GC1', 100))))));
+    }
+
+    // ownsLock is false when the row was released or cron-cleared under us
+    public function testOwnsLockFalseWhenRowRemoved()
+    {
+        $lockName = $this->callProtected('giftCardLockName', array('GC1'));
+        $this->assertTrue($this->instance->acquireLock($lockName));
+        $this->assertTrue($this->instance->ownsLock($lockName));
+
+        global $wpdb;
+        $wpdb->delete($wpdb->options, array('option_name' => 'rzp_wc_lock_' . $lockName));
+
+        $this->assertFalse($this->instance->ownsLock($lockName));
+    }
+
     // ------------------------------------------------- integration: partial lock
 
     // When only one of two cards in an order could be locked, the order is blocked before any debit: naming the
@@ -1133,6 +1186,39 @@ class Test_GiftCardBalanceRecheck extends WP_UnitTestCase
         $this->assertEquals('cancelled', $fresh->get_status());
         $this->assertCount(1, $payment->refunds);
         $this->assertStringContainsString('GC2', $fresh->get_meta(WC_Razorpay::GIFTCARD_BLOCKED_META));
+    }
+
+    // The lock-failure block path must survive a Razorpay 5xx/timeout on the payment fetch: the order is still
+    // blocked and held for a manual refund, never left completable by an unhandled exception.
+    public function testLockFailureBlocksEvenWhenThePaymentFetchThrows()
+    {
+        $order     = $this->pendingOrder();
+        $orderData = array('promotions' => array($this->giftCard('GC1', 30000)), 'notes' => array(), 'line_items_total' => 0, 'shipping_fee' => 0);
+
+        $api        = new stdClass();
+        $api->order = new class($orderData)
+        {
+            private $data;
+            public function __construct($data) { $this->data = $data; }
+            public function fetch($id) { return $this->data; }
+        };
+        $api->payment = new class
+        {
+            public function fetch($id) { throw new Exception('Razorpay 503'); }
+        };
+        $this->instance->shouldReceive('getRazorpayApiInstance')->andReturn($api);
+
+        // The card lock could not be obtained, and the payment cannot be fetched to refund
+        $this->instance->shouldReceive('claimPromotionLocks')->once()->andReturnNull();
+        $this->instance->shouldReceive('handlePromotions')->never();
+
+        $this->assertFalse($this->instance->update1ccOrderWC($order, $order->get_id(), 'pay_X'));
+
+        $fresh = wc_get_order($order->get_id());
+        $this->assertTrue($this->instance->isGiftCardOrderBlocked($fresh));
+        $this->assertFalse($fresh->is_paid());
+        $this->assertEquals('on-hold', $fresh->get_status());
+        $this->assertStringContainsString('could not be fetched', $this->noteText($fresh));
     }
 
     // ------------------------------------------ real concurrency (end to end)
