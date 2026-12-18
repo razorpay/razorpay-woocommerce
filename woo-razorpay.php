@@ -2829,14 +2829,21 @@ EOT;
             {
                 $this->giftCardCheckedOrderId = (int) $wcOrderId;
 
-                try
+                // A gift card without its exclusive lock cannot be debited safely: a concurrent order could spend the
+                // same balance between the check below and the debit, so a card we could not lock fails closed here.
+                $giftCardFailure = $this->unlockedGiftCard($razorpayData);
+
+                if ($giftCardFailure === null)
                 {
-                    $giftCardFailure = $this->giftCardPromotionFailure($razorpayData, $order);
-                }
-                catch (Throwable $e)
-                {
-                    // Fail closed: if the check itself breaks, the card was not verified
-                    $giftCardFailure = 'gift card check error: ' . $e->getMessage();
+                    try
+                    {
+                        $giftCardFailure = $this->giftCardPromotionFailure($razorpayData, $order);
+                    }
+                    catch (Throwable $e)
+                    {
+                        // Fail closed: if the check itself breaks, the card was not verified
+                        $giftCardFailure = 'gift card check error: ' . $e->getMessage();
+                    }
                 }
 
                 if ($giftCardFailure !== null)
@@ -3157,6 +3164,49 @@ EOT;
         // Seconds an order waits for another order that is using the same coupon or card
         const PROMOTION_LOCK_WAIT = 10;
 
+        // The one lock name for a gift card code, used both to claim the lock and to check it is held. Both call this
+        // so the two can never drift: a check against a differently built name would protect nothing.
+        protected function giftCardLockName($code)
+        {
+            return self::PROMOTION_LOCK_PREFIX . md5('card|' . strtolower(trim((string) $code)));
+        }
+
+        /**
+         * The masked identifier of the first gift card in the order whose exclusive lock this request does not hold,
+         * or null when every gift card is locked. claimPromotionLocks gives up waiting after PROMOTION_LOCK_WAIT and
+         * lets the order continue unlocked; for a gift card (real money, debited below) that is not safe, because a
+         * concurrent order could debit the same balance between the balance check and the debit. Such a card is
+         * blocked instead. Coupons keep the continue-without-lock behaviour: over-use is caught by the usage re-check.
+         */
+        protected function unlockedGiftCard($razorpayData)
+        {
+            foreach ($razorpayData['promotions'] ?? array() as $promotion)
+            {
+                if (($promotion['type'] ?? null) !== 'gift_card')
+                {
+                    continue;
+                }
+
+                $code = (string) ($promotion['code'] ?? '');
+
+                // An empty code is never locked (promotionLockNames skips it) and cannot name a real card, so checking
+                // for its lock would always fail; the balance re-check blocks it instead. Skipping it here keeps this
+                // check in step with the locks claimPromotionLocks actually claimed, card for card.
+                if (trim($code) === '')
+                {
+                    continue;
+                }
+
+                if (isset($this->heldLocks[$this->giftCardLockName($code)]) === false)
+                {
+                    // Card codes are bearer values: keep only the last 4 characters in notes and logs
+                    return 'gift card ending ' . substr($code, -4) . ' could not be locked for exclusive use';
+                }
+            }
+
+            return null;
+        }
+
         /**
          * Lock names for the promotions that two orders must not use at the same moment: every gift card, and
          * coupons with a usage limit. Unlimited coupons need no lock. Sorted, so two orders claim in one order.
@@ -3178,7 +3228,7 @@ EOT;
                 // Hashed: codes are bearer values and option names are length-limited
                 if ($type === 'gift_card')
                 {
-                    $names[] = self::PROMOTION_LOCK_PREFIX . md5('card|' . $code);
+                    $names[] = $this->giftCardLockName($code);
 
                     continue;
                 }

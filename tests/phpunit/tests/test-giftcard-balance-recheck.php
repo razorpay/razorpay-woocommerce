@@ -979,6 +979,198 @@ class Test_GiftCardBalanceRecheck extends WP_UnitTestCase
         $this->assertStringContainsString('Terra Wallet balance', wc_get_order($order->get_id())->get_meta(WC_Razorpay::GIFTCARD_BLOCKED_META));
     }
 
+    // A card whose exclusive lock this request does not hold is reported (masked); one it holds is not
+    public function testUnlockedGiftCardIsReportedWithMaskedCodeAndClearsOnceLocked()
+    {
+        $data = array('promotions' => array($this->giftCard('SECRET-CODE-1234', 100)));
+
+        $reason = $this->callProtected('unlockedGiftCard', array($data));
+        $this->assertStringContainsString('1234', $reason);
+        $this->assertStringNotContainsString('SECRET', $reason);
+        $this->assertStringContainsString('could not be locked', $reason);
+
+        // Claiming the card's lock (same name the guard checks) clears the failure
+        $lockName = $this->callProtected('giftCardLockName', array('secret-code-1234'));
+        $this->assertTrue($this->instance->acquireLock($lockName));
+
+        $this->assertNull($this->callProtected('unlockedGiftCard', array($data)));
+    }
+
+    // Fail closed: when the per-card lock could not be obtained (claim gave up waiting), a gift card order with
+    // plenty of balance is still blocked and refunded, never debited, so two orders cannot spend one card
+    public function testGiftCardOrderWithoutItsLockIsBlockedBeforeAnyDebit()
+    {
+        $this->yithCard(true, 500); // balance covers the 300 redemption; the block is only about the missing lock
+        $order   = $this->pendingOrder();
+        $payment = $this->payment();
+        $this->stubApi(array($this->giftCard('GC1', 30000)), $payment);
+
+        // The lock claim could not get the card lock and returned without it (no lock held by this request)
+        $this->instance->shouldReceive('claimPromotionLocks')->once()->andReturnNull();
+        $this->instance->shouldReceive('handlePromotions')->never();
+
+        $this->assertFalse($this->instance->update1ccOrderWC($order, $order->get_id(), 'pay_X'));
+
+        $fresh = wc_get_order($order->get_id());
+        $this->assertEquals('cancelled', $fresh->get_status());
+        $this->assertCount(1, $payment->refunds);
+        $this->assertStringContainsString('could not be locked', $fresh->get_meta(WC_Razorpay::GIFTCARD_BLOCKED_META));
+    }
+
+    // ---------------------------------------------- lock-name consistency
+
+    // The name used to check a card's lock is held must be the exact name claimPromotionLocks claims, in every case
+    // and spacing, or the check would guard a different name than was locked and protect nothing.
+    public function testGiftCardLockNameIsStableAndMatchesTheClaimedLock()
+    {
+        $base = $this->callProtected('giftCardLockName', array('GC1'));
+
+        foreach (array('gc1', ' GC1 ', "GC1\t", 'Gc1') as $variant)
+        {
+            $this->assertSame($base, $this->callProtected('giftCardLockName', array($variant)), $variant);
+        }
+
+        // promotionLockNames (what claimPromotionLocks claims) must produce exactly that name for the card
+        $names = $this->callProtected('promotionLockNames', array(array('promotions' => array($this->giftCard('GC1', 100)))));
+        $this->assertSame(array($base), $names);
+
+        // Different codes get different locks
+        $this->assertNotSame($base, $this->callProtected('giftCardLockName', array('GC2')));
+    }
+
+    // ------------------------------------------------- unlockedGiftCard matrix
+
+    public function testUnlockedGiftCardIsNullWithoutAnyGiftCard()
+    {
+        $this->assertNull($this->callProtected('unlockedGiftCard', array(array('promotions' => array()))));
+        $this->assertNull($this->callProtected('unlockedGiftCard', array(array())));
+        $this->assertNull($this->callProtected('unlockedGiftCard', array(array('promotions' => array(
+            array('type' => 'coupon', 'code' => 'SAVE10', 'value' => 100),
+            array('type' => 'terra_wallet', 'code' => 'W', 'value' => 100),
+        )))));
+    }
+
+    public function testUnlockedGiftCardIsNullWhenEveryCardIsLocked()
+    {
+        $this->instance->acquireLock($this->callProtected('giftCardLockName', array('GC1')));
+        $this->instance->acquireLock($this->callProtected('giftCardLockName', array('GC2')));
+
+        $data = array('promotions' => array($this->giftCard('GC1', 100), $this->giftCard('GC2', 100)));
+        $this->assertNull($this->callProtected('unlockedGiftCard', array($data)));
+    }
+
+    public function testUnlockedGiftCardFlagsTheUnlockedCardAmongLockedOnes()
+    {
+        $this->instance->acquireLock($this->callProtected('giftCardLockName', array('GC1')));
+        // GC2 is deliberately left unlocked
+
+        $data   = array('promotions' => array($this->giftCard('GC1', 100), $this->giftCard('GC2', 100)));
+        $reason = $this->callProtected('unlockedGiftCard', array($data));
+
+        $this->assertNotNull($reason);
+        $this->assertStringContainsString('GC2', $reason);
+        $this->assertStringNotContainsString('GC1', $reason);
+    }
+
+    // A card locked as 'gc1' covers the same card written 'GC1' or ' Gc1 ' in the order: one card, one lock
+    public function testUnlockedGiftCardTreatsCaseAndSpacingAsTheSameLockedCard()
+    {
+        $this->instance->acquireLock($this->callProtected('giftCardLockName', array('gc1')));
+
+        $data = array('promotions' => array($this->giftCard('GC1', 100), $this->giftCard(' Gc1 ', 100)));
+        $this->assertNull($this->callProtected('unlockedGiftCard', array($data)));
+    }
+
+    // An empty or whitespace-only code is never locked (claim skips it) and cannot name a real card, so the lock
+    // check skips it too — the balance re-check is what rejects such a malformed promotion
+    public function testUnlockedGiftCardSkipsEmptyOrWhitespaceCode()
+    {
+        $data = array('promotions' => array($this->giftCard('', 100), $this->giftCard('   ', 100)));
+        $this->assertNull($this->callProtected('unlockedGiftCard', array($data)));
+    }
+
+    // Short codes must mask without error (substr of the last 4 of a 2-char code is the whole code)
+    public function testUnlockedGiftCardMasksShortCodesSafely()
+    {
+        $reason = $this->callProtected('unlockedGiftCard', array(array('promotions' => array($this->giftCard('AB', 100)))));
+
+        $this->assertStringContainsString('AB', $reason);
+        $this->assertStringContainsString('could not be locked', $reason);
+    }
+
+    // The very first unlocked card short-circuits: a later card being locked does not matter
+    public function testUnlockedGiftCardReturnsOnTheFirstUnlockedCard()
+    {
+        $this->instance->acquireLock($this->callProtected('giftCardLockName', array('GC2')));
+
+        $data   = array('promotions' => array($this->giftCard('GC1', 100), $this->giftCard('GC2', 100)));
+        $reason = $this->callProtected('unlockedGiftCard', array($data));
+
+        $this->assertStringContainsString('GC1', $reason);
+    }
+
+    // ------------------------------------------------- integration: partial lock
+
+    // When only one of two cards in an order could be locked, the order is blocked before any debit: naming the
+    // unlocked card, refunding, and never calling handlePromotions
+    public function testOrderWithOnlyOneOfTwoCardsLockedIsBlockedBeforeAnyDebit()
+    {
+        $order   = $this->pendingOrder();
+        $payment = $this->payment();
+        $this->stubApi(array($this->giftCard('GC1', 100), $this->giftCard('GC2', 100)), $payment);
+
+        // Claim ran but could only get GC1's lock; GC2 stays unlocked
+        $this->instance->shouldReceive('claimPromotionLocks')->once()->andReturnUsing(function ()
+        {
+            $this->instance->acquireLock($this->callProtected('giftCardLockName', array('GC1')));
+        });
+        $this->instance->shouldReceive('giftCardPromotionFailure')->never(); // blocked before the balance check
+        $this->instance->shouldReceive('handlePromotions')->never();
+
+        $this->assertFalse($this->instance->update1ccOrderWC($order, $order->get_id(), 'pay_X'));
+
+        $fresh = wc_get_order($order->get_id());
+        $this->assertEquals('cancelled', $fresh->get_status());
+        $this->assertCount(1, $payment->refunds);
+        $this->assertStringContainsString('GC2', $fresh->get_meta(WC_Razorpay::GIFTCARD_BLOCKED_META));
+    }
+
+    // ------------------------------------------ real concurrency (end to end)
+
+    // The double-spend scenario itself: another order is mid-flight holding the card's real lock. This order's
+    // genuine claim waits, gives up (PROMOTION_LOCK_WAIT), and finds it still does not hold the lock, so it blocks
+    // and refunds instead of debiting — even though the card balance is ample. The other order's lock is untouched.
+    // (Exercises the real lock wait, so it is intentionally slow; group 'slow'.)
+    //
+    // @group slow
+    public function testConcurrentOrderHoldingTheCardLockBlocksThisOrderBeforeAnyDebit()
+    {
+        $this->yithCard(true, 5000); // ample balance: only the missing lock can stop this order
+
+        // A separate request (another order) holds the card lock, as if it were mid-debit
+        $other    = new WC_Razorpay(false);
+        $lockName = $this->callProtected('giftCardLockName', array('GC1'));
+        $this->assertTrue($other->acquireLock($lockName));
+
+        $order   = $this->pendingOrder();
+        $payment = $this->payment();
+        $this->stubApi(array($this->giftCard('GC1', 30000)), $payment);
+
+        // Real claimPromotionLocks here: it will wait for the held lock, give up, and proceed without it
+        $this->instance->shouldReceive('handlePromotions')->never();
+
+        $this->assertFalse($this->instance->update1ccOrderWC($order, $order->get_id(), 'pay_X'));
+
+        $fresh = wc_get_order($order->get_id());
+        $this->assertEquals('cancelled', $fresh->get_status());
+        $this->assertCount(1, $payment->refunds);
+        $this->assertStringContainsString('could not be locked', $fresh->get_meta(WC_Razorpay::GIFTCARD_BLOCKED_META));
+
+        // The in-flight order still owns its lock; this order neither stole nor released it
+        global $wpdb;
+        $this->assertNotNull($wpdb->get_var($wpdb->prepare("SELECT option_value FROM $wpdb->options WHERE option_name = %s", 'rzp_wc_lock_' . $lockName)));
+    }
+
     public function testGuardOffRunsExistingPromotionsEvenWhenShort()
     {
         $this->settings['giftcard_balance_guard'] = 'no';
