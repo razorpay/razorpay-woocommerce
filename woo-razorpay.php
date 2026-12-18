@@ -2758,6 +2758,44 @@ EOT;
             return $value === $this->heldLocks[$name] && (int) $value > time();
         }
 
+        /**
+         * Confirm this request still owns a lock and push its expiry out in one atomic step, so it cannot lapse (and
+         * be taken over) during the work that immediately follows. The conditional UPDATE matches only while the row
+         * still carries the expiry we wrote; if another request has taken the lock over, it matches nothing and this
+         * returns false, and the caller must not proceed. Two requests racing here are serialised by the row lock, so
+         * at most one renews and the other sees the takeover.
+         */
+        public function reassertLock($name, $ttl = self::LOCK_TTL)
+        {
+            global $wpdb;
+
+            if (isset($this->heldLocks[$name]) === false)
+            {
+                return false;
+            }
+
+            // Strictly greater than the expiry we hold, so the row's value always changes while it is still ours.
+            // An unchanged value would make the conditional UPDATE match zero rows and read as a takeover, which
+            // would spuriously block a valid order when reassert runs in the same second it was claimed.
+            $expiry = (string) max(time() + $ttl, (int) $this->heldLocks[$name] + 1);
+
+            $renewed = $wpdb->query($wpdb->prepare(
+                "UPDATE `$wpdb->options` SET `option_value` = %s WHERE `option_name` = %s AND `option_value` = %s",
+                $expiry,
+                self::LOCK_OPTION_PREFIX . $name,
+                $this->heldLocks[$name]
+            ));
+
+            if ($renewed !== 1)
+            {
+                return false;
+            }
+
+            $this->heldLocks[$name] = $expiry;
+
+            return true;
+        }
+
         // A request that exits while holding a lock (see updateOrder) leaves its row behind; the webhook cron clears them
         public static function deleteExpiredLocks()
         {
@@ -2830,21 +2868,7 @@ EOT;
 
                 if ($couponFailure !== null)
                 {
-                    // If the payment cannot be fetched (Razorpay 5xx/timeout) the order is still blocked, then
-                    // flagged for a manual refund. Throwing here would let a coupon-only order be completed.
-                    try
-                    {
-                        $payment = $api->payment->fetch($razorpayPaymentId);
-                    }
-                    catch (Throwable $e)
-                    {
-                        rzpLogError("Payment $razorpayPaymentId fetch failed while blocking orderId: $wcOrderId: " . $e->getMessage());
-                        $payment = null;
-                    }
-
-                    $this->blockGiftCardOrder($wcOrderId, $payment, $couponFailure, $razorpayPaymentId);
-
-                    return false;
+                    return $this->blockPromotionOrder($api, $wcOrderId, $razorpayPaymentId, $couponFailure);
                 }
             }
 
@@ -2871,21 +2895,7 @@ EOT;
 
                 if ($giftCardFailure !== null)
                 {
-                    // If the payment cannot be fetched (Razorpay 5xx/timeout) the order is still blocked, then
-                    // flagged for a manual refund. Throwing here would let the order be completed without a refund.
-                    try
-                    {
-                        $payment = $api->payment->fetch($razorpayPaymentId);
-                    }
-                    catch (Throwable $e)
-                    {
-                        rzpLogError("Payment $razorpayPaymentId fetch failed while blocking orderId: $wcOrderId: " . $e->getMessage());
-                        $payment = null;
-                    }
-
-                    $this->blockGiftCardOrder($wcOrderId, $payment, $giftCardFailure, $razorpayPaymentId);
-
-                    return false;
+                    return $this->blockPromotionOrder($api, $wcOrderId, $razorpayPaymentId, $giftCardFailure);
                 }
             }
 
@@ -3055,6 +3065,19 @@ EOT;
                 $order->save();
             }
 
+            // Last line of defence before the debit: the gate above ran before the address and shipping steps, which
+            // can take long enough for a 60s gift-card lock to lapse and be taken over. Re-confirm and renew each lock
+            // right here, so the debit below cannot run on a card another order now owns.
+            if ($this->isGiftCardGuardEnabled() && $this->hasGiftCardPromotion($razorpayData))
+            {
+                $lockFailure = $this->reassertGiftCardLocks($razorpayData);
+
+                if ($lockFailure !== null)
+                {
+                    return $this->blockPromotionOrder($api, $wcOrderId, $razorpayPaymentId, $lockFailure);
+                }
+            }
+
             // handle promotions in order which include handling coupons, gift cards and terra wallet if applicable
             $rzpPromotionAmount = $this->handlePromotions($razorpayData, $order, $wcOrderId, $razorpayPaymentId);
 
@@ -3208,13 +3231,40 @@ EOT;
 
         /**
          * The masked identifier of the first gift card in the order whose exclusive lock this request does not still
-         * own (verified against the database, see ownsLock), or null when every gift card is locked. claimPromotionLocks
-         * gives up waiting after PROMOTION_LOCK_WAIT and lets the order continue unlocked, and a lock can expire and be
-         * taken over mid-request; for a gift card (real money, debited below) neither is safe, because a concurrent
-         * order could debit the same balance. Such a card is blocked instead. Coupons keep the continue-without-lock
-         * behaviour: over-use is caught by the usage re-check.
+         * own, verified against the database (ownsLock) — a stale local record is not proof. Used at the gate, before
+         * the address and shipping steps, to fail a card we never locked or have already lost. claimPromotionLocks
+         * gives up waiting after PROMOTION_LOCK_WAIT and lets the order continue unlocked, so this can be non-null even
+         * right after the claim. Coupons keep the continue-without-lock behaviour: over-use is caught by the usage
+         * re-check.
          */
         protected function unlockedGiftCard($razorpayData)
+        {
+            return $this->firstGiftCardWithoutHeldLock($razorpayData, function ($name)
+            {
+                return $this->ownsLock($name);
+            });
+        }
+
+        /**
+         * The same check, run immediately before the debit, that also renews each lock it confirms (reassertLock). The
+         * gate above runs before the address and shipping steps, which can take long enough for a 60s lock to lapse and
+         * be taken over; renewing here means the lock cannot expire during the debit, and a lock already taken over
+         * fails closed. Returns the masked id of the first card we no longer own, or null.
+         */
+        protected function reassertGiftCardLocks($razorpayData)
+        {
+            return $this->firstGiftCardWithoutHeldLock($razorpayData, function ($name)
+            {
+                return $this->reassertLock($name, self::PROMOTION_LOCK_TTL);
+            });
+        }
+
+        /**
+         * Shared gift-card iteration for the two checks above: the masked identifier of the first gift card for which
+         * $stillHeld(lockName) is false, or null. Empty/whitespace codes are skipped, because promotionLockNames never
+         * locks them and the balance re-check rejects them; skipping keeps this in step with the locks actually claimed.
+         */
+        protected function firstGiftCardWithoutHeldLock($razorpayData, callable $stillHeld)
         {
             foreach ($razorpayData['promotions'] ?? array() as $promotion)
             {
@@ -3225,17 +3275,12 @@ EOT;
 
                 $code = (string) ($promotion['code'] ?? '');
 
-                // An empty code is never locked (promotionLockNames skips it) and cannot name a real card, so checking
-                // for its lock would always fail; the balance re-check blocks it instead. Skipping it here keeps this
-                // check in step with the locks claimPromotionLocks actually claimed, card for card.
                 if (trim($code) === '')
                 {
                     continue;
                 }
 
-                // Verified against the database, not the local record: a lock that expired and was taken over by
-                // another order no longer protects this debit, even though our stale heldLocks entry still names it.
-                if ($this->ownsLock($this->giftCardLockName($code)) === false)
+                if ($stillHeld($this->giftCardLockName($code)) === false)
                 {
                     // Card codes are bearer values: keep only the last 4 characters in notes and logs
                     return 'gift card ending ' . substr($code, -4) . ' could not be locked for exclusive use';
@@ -3535,6 +3580,29 @@ EOT;
             $order->update_status('cancelled');
 
             return true;
+        }
+
+        /**
+         * Block an order after payment because a promotion (coupon, gift card, or a gift-card lock) can no longer be
+         * honoured. The payment fetch is guarded: on a Razorpay 5xx/timeout the order is still blocked and held for a
+         * manual refund, never left completable by an unhandled exception. Always returns false, so a caller can
+         * `return $this->blockPromotionOrder(...)`.
+         */
+        protected function blockPromotionOrder($api, $wcOrderId, $razorpayPaymentId, $failure)
+        {
+            try
+            {
+                $payment = $api->payment->fetch($razorpayPaymentId);
+            }
+            catch (Throwable $e)
+            {
+                rzpLogError("Payment $razorpayPaymentId fetch failed while blocking orderId: $wcOrderId: " . $e->getMessage());
+                $payment = null;
+            }
+
+            $this->blockGiftCardOrder($wcOrderId, $payment, $failure, $razorpayPaymentId);
+
+            return false;
         }
 
         /**

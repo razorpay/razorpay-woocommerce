@@ -1162,6 +1162,103 @@ class Test_GiftCardBalanceRecheck extends WP_UnitTestCase
         $this->assertFalse($this->instance->ownsLock($lockName));
     }
 
+    // ------------------------------------------- reassertLock: verify + renew
+
+    private function lockValue($name)
+    {
+        global $wpdb;
+
+        return $wpdb->get_var($wpdb->prepare("SELECT option_value FROM $wpdb->options WHERE option_name = %s", 'rzp_wc_lock_' . $name));
+    }
+
+    // Renews when still owned, even when called in the same second it was claimed (the expiry must still move so the
+    // conditional update does not read an unchanged row as a takeover)
+    public function testReassertLockRenewsWhenStillOwnedInTheSameSecond()
+    {
+        $name = 'promo_reassert';
+        $this->assertTrue($this->instance->acquireLock($name, 60));
+        $before = (int) $this->lockValue($name);
+
+        $this->assertTrue($this->instance->reassertLock($name, 60));
+
+        $this->assertGreaterThan($before, (int) $this->lockValue($name), 'expiry moved forward');
+    }
+
+    public function testReassertLockFailsWhenTakenOverOrGoneOrNeverHeld()
+    {
+        $name = 'promo_reassert2';
+        $this->assertTrue($this->instance->acquireLock($name, 60));
+
+        // Taken over: the row now carries another request's expiry
+        global $wpdb;
+        $wpdb->update($wpdb->options, array('option_value' => (string) (time() + 999)), array('option_name' => 'rzp_wc_lock_' . $name));
+        $this->assertFalse($this->instance->reassertLock($name, 60), 'taken over');
+
+        // Never held by this request
+        $this->assertFalse((new WC_Razorpay(false))->reassertLock('promo_never', 60), 'never held');
+
+        // Row removed under us
+        $name3 = 'promo_reassert3';
+        $this->assertTrue($this->instance->acquireLock($name3, 60));
+        $wpdb->delete($wpdb->options, array('option_name' => 'rzp_wc_lock_' . $name3));
+        $this->assertFalse($this->instance->reassertLock($name3, 60), 'row gone');
+    }
+
+    // reassertGiftCardLocks renews every held card lock and flags the first one taken over
+    public function testReassertGiftCardLocksRenewsHeldAndFlagsTakenOver()
+    {
+        $this->instance->acquireLock($this->callProtected('giftCardLockName', array('GC1')), 60);
+        $this->instance->acquireLock($this->callProtected('giftCardLockName', array('GC2')), 60);
+
+        $data = array('promotions' => array($this->giftCard('GC1', 100), $this->giftCard('GC2', 100)));
+        $this->assertNull($this->callProtected('reassertGiftCardLocks', array($data)), 'both held');
+
+        // GC2 is taken over between calls
+        global $wpdb;
+        $wpdb->update($wpdb->options, array('option_value' => (string) (time() + 999)), array('option_name' => 'rzp_wc_lock_' . $this->callProtected('giftCardLockName', array('GC2'))));
+
+        $reason = $this->callProtected('reassertGiftCardLocks', array($data));
+        $this->assertStringContainsString('GC2', $reason);
+        $this->assertStringContainsString('could not be locked', $reason);
+    }
+
+    // The TOCTOU the second review raised: the gate passes, then the lock is taken over during the (slow) address
+    // step, and the pre-debit reassert catches it — the order is blocked and refunded, the card never debited.
+    public function testLockTakenOverDuringTheAddressStepBlocksBeforeDebit()
+    {
+        $this->yithCard(true, 5000); // ample balance: only the lost lock can stop this order
+        $order   = $this->pendingOrder();
+        $payment = $this->payment();
+        $this->enable1cc($order);
+        $this->stubApi(array($this->giftCard('GC1', 30000)), $payment);
+
+        $lockName = $this->callProtected('giftCardLockName', array('GC1'));
+
+        // The claim acquires the lock, so the early gate passes
+        $this->instance->shouldReceive('claimPromotionLocks')->once()->andReturnUsing(function () use ($lockName)
+        {
+            $this->instance->acquireLock($lockName, 60);
+        });
+
+        // During the address step another order takes the lock over (rewrites the row with its own expiry)
+        $this->instance->shouldReceive('updateOrderAddress')->once()->andReturnUsing(function () use ($lockName)
+        {
+            global $wpdb;
+            $wpdb->update($wpdb->options, array('option_value' => (string) (time() + 999)), array('option_name' => 'rzp_wc_lock_' . $lockName));
+        });
+
+        // The debit must never run
+        $this->instance->shouldReceive('handlePromotions')->never();
+
+        $this->instance->updateOrder($order, true, '', 'pay_X', null, true);
+
+        $fresh = wc_get_order($order->get_id());
+        $this->assertEquals('cancelled', $fresh->get_status());
+        $this->assertCount(1, $payment->refunds);
+        $this->assertStringContainsString('could not be locked', $fresh->get_meta(WC_Razorpay::GIFTCARD_BLOCKED_META));
+        $this->assertStringNotContainsString('Razorpay payment successful', $this->noteText($fresh));
+    }
+
     // ------------------------------------------------- integration: partial lock
 
     // When only one of two cards in an order could be locked, the order is blocked before any debit: naming the
