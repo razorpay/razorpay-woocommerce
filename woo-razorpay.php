@@ -3066,15 +3066,17 @@ EOT;
             }
 
             // Last line of defence before the debit: the gate above ran before the address and shipping steps, which
-            // can take long enough for a 60s gift-card lock to lapse and be taken over. Re-confirm and renew each lock
-            // right here, so the debit below cannot run on a card another order now owns.
+            // can take long enough for a 60s gift-card lock to lapse and be taken over. Re-confirm each lock here and
+            // renew it, so a lock another order has already taken fails closed and the one we keep stays valid across
+            // the debit that follows (a debit far longer than the renewed TTL would still reopen the window).
             if ($this->isGiftCardGuardEnabled() && $this->hasGiftCardPromotion($razorpayData))
             {
                 $lockFailure = $this->reassertGiftCardLocks($razorpayData);
 
                 if ($lockFailure !== null)
                 {
-                    return $this->blockPromotionOrder($api, $wcOrderId, $razorpayPaymentId, $lockFailure);
+                    // $razorpayPaymentData was fetched just above, so reuse it: the automatic refund still runs
+                    return $this->blockPromotionOrder($api, $wcOrderId, $razorpayPaymentId, $lockFailure, $razorpayPaymentData);
                 }
             }
 
@@ -3125,6 +3127,10 @@ EOT;
         // PLUG-04 (gift card double spend): set on orders blocked by the post-payment gift card re-check
         const GIFTCARD_BLOCKED_META = '_rzp_giftcard_blocked';
 
+        // Tail of the block reason for a lock-contention block (the card could not be held exclusively; balance was
+        // not the problem). Written into the block meta and matched back out to word the refund and shopper messages.
+        const GIFTCARD_LOCK_FAILURE = 'could not be locked for exclusive use';
+
         // Order id whose gift card promotions this request checked; used by the pre-completion re-check
         protected $giftCardCheckedOrderId = null;
 
@@ -3143,10 +3149,34 @@ EOT;
             return $order && $order->get_meta(self::GIFTCARD_BLOCKED_META) !== '';
         }
 
+        // The order was blocked because the gift card could not be held exclusively, not because its balance was short:
+        // the refund note and shopper message must not claim an insufficient balance (it may well have been ample).
+        protected function isLockContentionBlock($order)
+        {
+            return strpos((string) $order->get_meta(self::GIFTCARD_BLOCKED_META), self::GIFTCARD_LOCK_FAILURE) !== false;
+        }
+
         // The same block flag is used for coupons; its value says which check failed
         protected function isCouponBlock($order)
         {
             return strpos((string) $order->get_meta(self::GIFTCARD_BLOCKED_META), 'coupon ') === 0;
+        }
+
+        // Reason recorded on the Razorpay refund, true to why the order was blocked so dashboard reconciliation is not
+        // misled. Lock contention is not a balance problem, so it must not be reported as one.
+        protected function blockRefundReason($order)
+        {
+            if ($this->isCouponBlock($order))
+            {
+                return 'Coupon usage limit reached';
+            }
+
+            if ($this->isLockContentionBlock($order))
+            {
+                return 'Gift card locked by another order';
+            }
+
+            return 'Gift card balance insufficient';
         }
 
         protected function hasGiftCardPromotion($razorpayData)
@@ -3283,7 +3313,7 @@ EOT;
                 if ($stillHeld($this->giftCardLockName($code)) === false)
                 {
                     // Card codes are bearer values: keep only the last 4 characters in notes and logs
-                    return 'gift card ending ' . substr($code, -4) . ' could not be locked for exclusive use';
+                    return 'gift card ending ' . substr($code, -4) . ' ' . self::GIFTCARD_LOCK_FAILURE;
                 }
             }
 
@@ -3552,7 +3582,7 @@ EOT;
                     $refund = $payment->refund(array(
                         'amount' => $refundable,
                         'notes'  => array(
-                            'reason'              => $this->isCouponBlock($order) ? 'Coupon usage limit reached' : 'Gift card balance insufficient',
+                            'reason'              => $this->blockRefundReason($order),
                             'order_id'            => $orderId,
                             'refund_from_website' => true,
                             'source'              => 'woocommerce',
@@ -3584,20 +3614,24 @@ EOT;
 
         /**
          * Block an order after payment because a promotion (coupon, gift card, or a gift-card lock) can no longer be
-         * honoured. The payment fetch is guarded: on a Razorpay 5xx/timeout the order is still blocked and held for a
-         * manual refund, never left completable by an unhandled exception. Always returns false, so a caller can
+         * honoured. Pass $payment when this request has already fetched it, so the automatic refund still runs; only
+         * when it has not is the payment fetched here, guarded so a Razorpay 5xx/timeout still blocks the order and
+         * holds it for a manual refund rather than throwing. Always returns false, so a caller can
          * `return $this->blockPromotionOrder(...)`.
          */
-        protected function blockPromotionOrder($api, $wcOrderId, $razorpayPaymentId, $failure)
+        protected function blockPromotionOrder($api, $wcOrderId, $razorpayPaymentId, $failure, $payment = null)
         {
-            try
+            if ($payment === null)
             {
-                $payment = $api->payment->fetch($razorpayPaymentId);
-            }
-            catch (Throwable $e)
-            {
-                rzpLogError("Payment $razorpayPaymentId fetch failed while blocking orderId: $wcOrderId: " . $e->getMessage());
-                $payment = null;
+                try
+                {
+                    $payment = $api->payment->fetch($razorpayPaymentId);
+                }
+                catch (Throwable $e)
+                {
+                    rzpLogError("Payment $razorpayPaymentId fetch failed while blocking orderId: $wcOrderId: " . $e->getMessage());
+                    $payment = null;
+                }
             }
 
             $this->blockGiftCardOrder($wcOrderId, $payment, $failure, $razorpayPaymentId);
@@ -3663,15 +3697,24 @@ EOT;
          */
         protected function redirectBlockedGiftCardShopper($order)
         {
-            $message = $order->has_status('cancelled')
-                ? 'Your gift card balance was insufficient, so your order could not be placed. Any amount charged will be refunded.'
-                : 'There is a problem with the gift card on your order. The store will contact you.';
-
             if ($this->isCouponBlock($order))
             {
                 $message = $order->has_status('cancelled')
                     ? 'The coupon on your order is no longer available, so your order could not be placed. Any amount charged will be refunded.'
                     : 'There is a problem with the coupon on your order. The store will contact you.';
+            }
+            else if ($this->isLockContentionBlock($order))
+            {
+                // Transient: the balance was not the problem, so invite a retry rather than claim it was insufficient
+                $message = $order->has_status('cancelled')
+                    ? 'Your gift card was being used by another order, so your order could not be placed. Any amount charged will be refunded. Please try again.'
+                    : 'There is a problem with the gift card on your order. The store will contact you.';
+            }
+            else
+            {
+                $message = $order->has_status('cancelled')
+                    ? 'Your gift card balance was insufficient, so your order could not be placed. Any amount charged will be refunded.'
+                    : 'There is a problem with the gift card on your order. The store will contact you.';
             }
 
             $this->add_notice($message, 'error');

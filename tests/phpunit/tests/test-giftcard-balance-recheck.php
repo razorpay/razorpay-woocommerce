@@ -1259,6 +1259,133 @@ class Test_GiftCardBalanceRecheck extends WP_UnitTestCase
         $this->assertStringNotContainsString('Razorpay payment successful', $this->noteText($fresh));
     }
 
+    // ---------------------------------- lock-contention block: accurate messaging
+
+    public function testIsLockContentionBlockDistinguishesTheReasons()
+    {
+        $order = $this->pendingOrder();
+
+        $order->update_meta_data(WC_Razorpay::GIFTCARD_BLOCKED_META, 'gift card ending GC1 ' . WC_Razorpay::GIFTCARD_LOCK_FAILURE);
+        $order->save();
+        $this->assertTrue($this->callProtected('isLockContentionBlock', array(wc_get_order($order->get_id()))));
+        $this->assertFalse($this->callProtected('isCouponBlock', array(wc_get_order($order->get_id()))));
+
+        $order->update_meta_data(WC_Razorpay::GIFTCARD_BLOCKED_META, 'gift card ending GC1 cannot cover 300');
+        $order->save();
+        $this->assertFalse($this->callProtected('isLockContentionBlock', array(wc_get_order($order->get_id()))), 'balance block');
+
+        $order->update_meta_data(WC_Razorpay::GIFTCARD_BLOCKED_META, 'coupon once has reached its usage limit');
+        $order->save();
+        $this->assertFalse($this->callProtected('isLockContentionBlock', array(wc_get_order($order->get_id()))), 'coupon block');
+    }
+
+    // The Razorpay refund note must not claim an insufficient balance for a lock-contention block (the balance was ample)
+    public function testLockContentionBlockRefundReasonIsNotBalanceInsufficient()
+    {
+        $order   = $this->pendingOrder();
+        $payment = $this->payment('card', 30000);
+
+        $this->callProtected('blockGiftCardOrder', array($order->get_id(), $payment, 'gift card ending GC1 ' . WC_Razorpay::GIFTCARD_LOCK_FAILURE));
+
+        $this->assertCount(1, $payment->refunds);
+        $this->assertSame('Gift card locked by another order', $payment->refunds[0]['notes']['reason']);
+        $this->assertEquals('cancelled', wc_get_order($order->get_id())->get_status());
+    }
+
+    // A balance block still reports the balance reason (unchanged)
+    public function testBalanceBlockRefundReasonUnchanged()
+    {
+        $order   = $this->pendingOrder();
+        $payment = $this->payment('card', 30000);
+
+        $this->callProtected('blockGiftCardOrder', array($order->get_id(), $payment, 'gift card ending GC1 cannot cover 300'));
+
+        $this->assertSame('Gift card balance insufficient', $payment->refunds[0]['notes']['reason']);
+    }
+
+    // The shopper is told the card was in use (and to retry), not that their balance was insufficient
+    public function testLockContentionShopperMessageInvitesRetry()
+    {
+        add_filter('wp_redirect', function ($location)
+        {
+            throw new RuntimeException('redirect:' . $location);
+        });
+
+        $order = $this->pendingOrder();
+        $order->update_meta_data(WC_Razorpay::GIFTCARD_BLOCKED_META, 'gift card ending GC1 ' . WC_Razorpay::GIFTCARD_LOCK_FAILURE);
+        $order->save();
+        $order->update_status('cancelled');
+
+        $this->instance->shouldReceive('add_notice')->once()
+            ->with('Your gift card was being used by another order, so your order could not be placed. Any amount charged will be refunded. Please try again.', 'error');
+
+        try
+        {
+            $this->callProtected('redirectBlockedGiftCardShopper', array(wc_get_order($order->get_id())));
+            $this->fail('expected a redirect');
+        }
+        catch (RuntimeException $e)
+        {
+            $this->assertEquals('redirect:' . wc_get_cart_url(), $e->getMessage());
+        }
+    }
+
+    // The pre-debit block reuses the payment fetched earlier in the request, so the automatic refund still runs even
+    // if a fresh fetch would fail (Razorpay 5xx/timeout): the order is refunded and cancelled, not held for manual refund.
+    public function testPreDebitBlockReusesTheFetchedPaymentSoRefundStillRuns()
+    {
+        $this->yithCard(true, 5000);
+        $order   = $this->pendingOrder();
+        $payment = $this->payment('card', 30000);
+        $this->enable1cc($order);
+
+        $lockName  = $this->callProtected('giftCardLockName', array('GC1'));
+        $orderData = array('promotions' => array($this->giftCard('GC1', 30000)), 'notes' => array(), 'line_items_total' => 0, 'shipping_fee' => 0);
+
+        // payment->fetch succeeds once (the fetch before the debit) and throws on any later call
+        $api        = new stdClass();
+        $api->order = new class($orderData)
+        {
+            private $data;
+            public function __construct($data) { $this->data = $data; }
+            public function fetch($id) { return $this->data; }
+        };
+        $api->payment = new class($payment)
+        {
+            private $payment;
+            private $calls = 0;
+            public function __construct($payment) { $this->payment = $payment; }
+            public function fetch($id)
+            {
+                if (++$this->calls > 1)
+                {
+                    throw new Exception('Razorpay 503 on re-fetch');
+                }
+
+                return $this->payment;
+            }
+        };
+        $this->instance->shouldReceive('getRazorpayApiInstance')->andReturn($api);
+
+        $this->instance->shouldReceive('claimPromotionLocks')->once()->andReturnUsing(function () use ($lockName)
+        {
+            $this->instance->acquireLock($lockName, 60);
+        });
+        $this->instance->shouldReceive('updateOrderAddress')->once()->andReturnUsing(function () use ($lockName)
+        {
+            global $wpdb;
+            $wpdb->update($wpdb->options, array('option_value' => (string) (time() + 999)), array('option_name' => 'rzp_wc_lock_' . $lockName));
+        });
+        $this->instance->shouldReceive('handlePromotions')->never();
+
+        $this->instance->updateOrder($order, true, '', 'pay_X', null, true);
+
+        $fresh = wc_get_order($order->get_id());
+        $this->assertEquals('cancelled', $fresh->get_status(), 'refunded automatically, not held');
+        $this->assertCount(1, $payment->refunds);
+        $this->assertSame('Gift card locked by another order', $payment->refunds[0]['notes']['reason']);
+    }
+
     // ------------------------------------------------- integration: partial lock
 
     // When only one of two cards in an order could be locked, the order is blocked before any debit: naming the
