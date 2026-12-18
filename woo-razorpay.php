@@ -2735,6 +2735,67 @@ EOT;
             unset($this->heldLocks[$name]);
         }
 
+        /**
+         * Whether this request still genuinely owns a lock, read from the database, not from the local record alone.
+         * A lock expires after its TTL and acquireLock lets another request take over an expired row; after that the
+         * local heldLocks entry is stale. The row is still ours only if it carries the exact expiry we wrote (a
+         * takeover rewrites it) and has not itself expired (an expired row can be taken over at any moment).
+         */
+        public function ownsLock($name)
+        {
+            global $wpdb;
+
+            if (isset($this->heldLocks[$name]) === false)
+            {
+                return false;
+            }
+
+            $value = $wpdb->get_var($wpdb->prepare(
+                "SELECT `option_value` FROM `$wpdb->options` WHERE `option_name` = %s",
+                self::LOCK_OPTION_PREFIX . $name
+            ));
+
+            return $value === $this->heldLocks[$name] && (int) $value > time();
+        }
+
+        /**
+         * Confirm this request still owns a lock and push its expiry out in one atomic step, so it cannot lapse (and
+         * be taken over) during the work that immediately follows. The conditional UPDATE matches only while the row
+         * still carries the expiry we wrote; if another request has taken the lock over, it matches nothing and this
+         * returns false, and the caller must not proceed. Two requests racing here are serialised by the row lock, so
+         * at most one renews and the other sees the takeover.
+         */
+        public function reassertLock($name, $ttl = self::LOCK_TTL)
+        {
+            global $wpdb;
+
+            if (isset($this->heldLocks[$name]) === false)
+            {
+                return false;
+            }
+
+            // Strictly greater than the expiry we hold, so the row's value always changes while it is still ours.
+            // An unchanged value would make the conditional UPDATE match zero rows and read as a takeover, which
+            // would spuriously block a valid order when reassert runs in the same second it was claimed.
+            $expiry = (string) max(time() + $ttl, (int) $this->heldLocks[$name] + 1);
+
+            $renewed = $wpdb->query($wpdb->prepare(
+                "UPDATE `$wpdb->options` SET `option_value` = %s WHERE `option_name` = %s AND `option_value` = %s",
+                $expiry,
+                self::LOCK_OPTION_PREFIX . $name,
+                $this->heldLocks[$name]
+            ));
+
+            if ($renewed !== 1)
+            {
+                return false;
+            }
+
+            $this->heldLocks[$name] = $expiry;
+
+            return true;
+        }
+
         // A request that exits while holding a lock (see updateOrder) leaves its row behind; the webhook cron clears them
         public static function deleteExpiredLocks()
         {
@@ -2807,21 +2868,7 @@ EOT;
 
                 if ($couponFailure !== null)
                 {
-                    // If the payment cannot be fetched (Razorpay 5xx/timeout) the order is still blocked, then
-                    // flagged for a manual refund. Throwing here would let a coupon-only order be completed.
-                    try
-                    {
-                        $payment = $api->payment->fetch($razorpayPaymentId);
-                    }
-                    catch (Throwable $e)
-                    {
-                        rzpLogError("Payment $razorpayPaymentId fetch failed while blocking orderId: $wcOrderId: " . $e->getMessage());
-                        $payment = null;
-                    }
-
-                    $this->blockGiftCardOrder($wcOrderId, $payment, $couponFailure, $razorpayPaymentId);
-
-                    return false;
+                    return $this->blockPromotionOrder($api, $wcOrderId, $razorpayPaymentId, $couponFailure);
                 }
             }
 
@@ -2829,21 +2876,26 @@ EOT;
             {
                 $this->giftCardCheckedOrderId = (int) $wcOrderId;
 
-                try
+                // A gift card without its exclusive lock cannot be debited safely: a concurrent order could spend the
+                // same balance between the check below and the debit, so a card we could not lock fails closed here.
+                $giftCardFailure = $this->unlockedGiftCard($razorpayData);
+
+                if ($giftCardFailure === null)
                 {
-                    $giftCardFailure = $this->giftCardPromotionFailure($razorpayData, $order);
-                }
-                catch (Throwable $e)
-                {
-                    // Fail closed: if the check itself breaks, the card was not verified
-                    $giftCardFailure = 'gift card check error: ' . $e->getMessage();
+                    try
+                    {
+                        $giftCardFailure = $this->giftCardPromotionFailure($razorpayData, $order);
+                    }
+                    catch (Throwable $e)
+                    {
+                        // Fail closed: if the check itself breaks, the card was not verified
+                        $giftCardFailure = 'gift card check error: ' . $e->getMessage();
+                    }
                 }
 
                 if ($giftCardFailure !== null)
                 {
-                    $this->blockGiftCardOrder($wcOrderId, $api->payment->fetch($razorpayPaymentId), $giftCardFailure);
-
-                    return false;
+                    return $this->blockPromotionOrder($api, $wcOrderId, $razorpayPaymentId, $giftCardFailure);
                 }
             }
 
@@ -3013,6 +3065,21 @@ EOT;
                 $order->save();
             }
 
+            // Last line of defence before the debit: the gate above ran before the address and shipping steps, which
+            // can take long enough for a 60s gift-card lock to lapse and be taken over. Re-confirm each lock here and
+            // renew it, so a lock another order has already taken fails closed and the one we keep stays valid across
+            // the debit that follows (a debit far longer than the renewed TTL would still reopen the window).
+            if ($this->isGiftCardGuardEnabled() && $this->hasGiftCardPromotion($razorpayData))
+            {
+                $lockFailure = $this->reassertGiftCardLocks($razorpayData);
+
+                if ($lockFailure !== null)
+                {
+                    // $razorpayPaymentData was fetched just above, so reuse it: the automatic refund still runs
+                    return $this->blockPromotionOrder($api, $wcOrderId, $razorpayPaymentId, $lockFailure, $razorpayPaymentData);
+                }
+            }
+
             // handle promotions in order which include handling coupons, gift cards and terra wallet if applicable
             $rzpPromotionAmount = $this->handlePromotions($razorpayData, $order, $wcOrderId, $razorpayPaymentId);
 
@@ -3060,6 +3127,14 @@ EOT;
         // PLUG-04 (gift card double spend): set on orders blocked by the post-payment gift card re-check
         const GIFTCARD_BLOCKED_META = '_rzp_giftcard_blocked';
 
+        // Tail of the block reason for a lock-contention block (the card could not be held exclusively; balance was
+        // not the problem). Written into the block meta and matched back out to word the refund and shopper messages.
+        const GIFTCARD_LOCK_FAILURE = 'could not be locked for exclusive use';
+
+        // Phrase in a gift-card balance-shortfall reason (giftCardPromotionFailure). Used to tell a genuine balance
+        // block apart from the other causes, which must not be reported to the shopper or Razorpay as a balance problem.
+        const GIFTCARD_BALANCE_FAILURE = 'cannot cover';
+
         // Order id whose gift card promotions this request checked; used by the pre-completion re-check
         protected $giftCardCheckedOrderId = null;
 
@@ -3078,10 +3153,71 @@ EOT;
             return $order && $order->get_meta(self::GIFTCARD_BLOCKED_META) !== '';
         }
 
+        // The order was blocked because the gift card could not be held exclusively, not because its balance was short:
+        // the refund note and shopper message must not claim an insufficient balance (it may well have been ample).
+        protected function isLockContentionBlock($order)
+        {
+            return strpos((string) $order->get_meta(self::GIFTCARD_BLOCKED_META), self::GIFTCARD_LOCK_FAILURE) !== false;
+        }
+
         // The same block flag is used for coupons; its value says which check failed
         protected function isCouponBlock($order)
         {
             return strpos((string) $order->get_meta(self::GIFTCARD_BLOCKED_META), 'coupon ') === 0;
+        }
+
+        // A genuine gift-card balance shortfall, told apart from a Terra Wallet shortfall (which also reads "cannot
+        // cover") by the "gift card ending" prefix of the gift-card reason.
+        protected function isBalanceBlock($order)
+        {
+            $reason = (string) $order->get_meta(self::GIFTCARD_BLOCKED_META);
+
+            return strpos($reason, 'gift card ending') === 0 && strpos($reason, self::GIFTCARD_BALANCE_FAILURE) !== false;
+        }
+
+        /**
+         * Which kind of block an order carries, from its reason meta, so the refund note and shopper message state a
+         * true cause. 'other' covers the uncommon blocks (Terra Wallet, a check or order-update error): these must not
+         * be reported as a gift-card balance shortfall. Order matters — the lock reason also starts "gift card ending".
+         */
+        protected function blockCategory($order)
+        {
+            if ($this->isCouponBlock($order))
+            {
+                return 'coupon';
+            }
+
+            if ($this->isLockContentionBlock($order))
+            {
+                return 'lock';
+            }
+
+            if ($this->isBalanceBlock($order))
+            {
+                return 'balance';
+            }
+
+            return 'other';
+        }
+
+        // Reason recorded on the Razorpay refund, true to why the order was blocked so dashboard reconciliation is not
+        // misled. Only a genuine balance shortfall is reported as one.
+        protected function blockRefundReason($order)
+        {
+            switch ($this->blockCategory($order))
+            {
+                case 'coupon':
+                    return 'Coupon usage limit reached';
+
+                case 'lock':
+                    return 'Gift card locked by another order';
+
+                case 'balance':
+                    return 'Gift card balance insufficient';
+
+                default:
+                    return 'Promotion could not be applied';
+            }
         }
 
         protected function hasGiftCardPromotion($razorpayData)
@@ -3128,7 +3264,7 @@ EOT;
                 if ($this->isBalanceInsufficient($this->giftCardBalance($card['code']), $card['paise']))
                 {
                     // Card codes are bearer values: keep only the last 4 characters in notes and logs
-                    return 'gift card ending ' . substr($card['code'], -4) . ' cannot cover ' . ($card['paise'] / 100);
+                    return 'gift card ending ' . substr($card['code'], -4) . ' ' . self::GIFTCARD_BALANCE_FAILURE . ' ' . ($card['paise'] / 100);
                 }
             }
 
@@ -3157,6 +3293,74 @@ EOT;
         // Seconds an order waits for another order that is using the same coupon or card
         const PROMOTION_LOCK_WAIT = 10;
 
+        // The one lock name for a gift card code, used both to claim the lock and to check it is held. Both call this
+        // so the two can never drift: a check against a differently built name would protect nothing.
+        protected function giftCardLockName($code)
+        {
+            return self::PROMOTION_LOCK_PREFIX . md5('card|' . strtolower(trim((string) $code)));
+        }
+
+        /**
+         * The masked identifier of the first gift card in the order whose exclusive lock this request does not still
+         * own, verified against the database (ownsLock) — a stale local record is not proof. Used at the gate, before
+         * the address and shipping steps, to fail a card we never locked or have already lost. claimPromotionLocks
+         * gives up waiting after PROMOTION_LOCK_WAIT and lets the order continue unlocked, so this can be non-null even
+         * right after the claim. Coupons keep the continue-without-lock behaviour: over-use is caught by the usage
+         * re-check.
+         */
+        protected function unlockedGiftCard($razorpayData)
+        {
+            return $this->firstGiftCardWithoutHeldLock($razorpayData, function ($name)
+            {
+                return $this->ownsLock($name);
+            });
+        }
+
+        /**
+         * The same check, run immediately before the debit, that also renews each lock it confirms (reassertLock). The
+         * gate above runs before the address and shipping steps, which can take long enough for a 60s lock to lapse and
+         * be taken over; renewing here means the lock cannot expire during the debit, and a lock already taken over
+         * fails closed. Returns the masked id of the first card we no longer own, or null.
+         */
+        protected function reassertGiftCardLocks($razorpayData)
+        {
+            return $this->firstGiftCardWithoutHeldLock($razorpayData, function ($name)
+            {
+                return $this->reassertLock($name, self::PROMOTION_LOCK_TTL);
+            });
+        }
+
+        /**
+         * Shared gift-card iteration for the two checks above: the masked identifier of the first gift card for which
+         * $stillHeld(lockName) is false, or null. Empty/whitespace codes are skipped, because promotionLockNames never
+         * locks them and the balance re-check rejects them; skipping keeps this in step with the locks actually claimed.
+         */
+        protected function firstGiftCardWithoutHeldLock($razorpayData, callable $stillHeld)
+        {
+            foreach ($razorpayData['promotions'] ?? array() as $promotion)
+            {
+                if (($promotion['type'] ?? null) !== 'gift_card')
+                {
+                    continue;
+                }
+
+                $code = (string) ($promotion['code'] ?? '');
+
+                if (trim($code) === '')
+                {
+                    continue;
+                }
+
+                if ($stillHeld($this->giftCardLockName($code)) === false)
+                {
+                    // Card codes are bearer values: keep only the last 4 characters in notes and logs
+                    return 'gift card ending ' . substr($code, -4) . ' ' . self::GIFTCARD_LOCK_FAILURE;
+                }
+            }
+
+            return null;
+        }
+
         /**
          * Lock names for the promotions that two orders must not use at the same moment: every gift card, and
          * coupons with a usage limit. Unlimited coupons need no lock. Sorted, so two orders claim in one order.
@@ -3178,7 +3382,7 @@ EOT;
                 // Hashed: codes are bearer values and option names are length-limited
                 if ($type === 'gift_card')
                 {
-                    $names[] = self::PROMOTION_LOCK_PREFIX . md5('card|' . $code);
+                    $names[] = $this->giftCardLockName($code);
 
                     continue;
                 }
@@ -3419,7 +3623,7 @@ EOT;
                     $refund = $payment->refund(array(
                         'amount' => $refundable,
                         'notes'  => array(
-                            'reason'              => $this->isCouponBlock($order) ? 'Coupon usage limit reached' : 'Gift card balance insufficient',
+                            'reason'              => $this->blockRefundReason($order),
                             'order_id'            => $orderId,
                             'refund_from_website' => true,
                             'source'              => 'woocommerce',
@@ -3447,6 +3651,33 @@ EOT;
             $order->update_status('cancelled');
 
             return true;
+        }
+
+        /**
+         * Block an order after payment because a promotion (coupon, gift card, or a gift-card lock) can no longer be
+         * honoured. Pass $payment when this request has already fetched it, so the automatic refund still runs; only
+         * when it has not is the payment fetched here, guarded so a Razorpay 5xx/timeout still blocks the order and
+         * holds it for a manual refund rather than throwing. Always returns false, so a caller can
+         * `return $this->blockPromotionOrder(...)`.
+         */
+        protected function blockPromotionOrder($api, $wcOrderId, $razorpayPaymentId, $failure, $payment = null)
+        {
+            if ($payment === null)
+            {
+                try
+                {
+                    $payment = $api->payment->fetch($razorpayPaymentId);
+                }
+                catch (Throwable $e)
+                {
+                    rzpLogError("Payment $razorpayPaymentId fetch failed while blocking orderId: $wcOrderId: " . $e->getMessage());
+                    $payment = null;
+                }
+            }
+
+            $this->blockGiftCardOrder($wcOrderId, $payment, $failure, $razorpayPaymentId);
+
+            return false;
         }
 
         /**
@@ -3507,15 +3738,34 @@ EOT;
          */
         protected function redirectBlockedGiftCardShopper($order)
         {
-            $message = $order->has_status('cancelled')
-                ? 'Your gift card balance was insufficient, so your order could not be placed. Any amount charged will be refunded.'
-                : 'There is a problem with the gift card on your order. The store will contact you.';
+            $cancelled = $order->has_status('cancelled');
 
-            if ($this->isCouponBlock($order))
+            switch ($this->blockCategory($order))
             {
-                $message = $order->has_status('cancelled')
-                    ? 'The coupon on your order is no longer available, so your order could not be placed. Any amount charged will be refunded.'
-                    : 'There is a problem with the coupon on your order. The store will contact you.';
+                case 'coupon':
+                    $message = $cancelled
+                        ? 'The coupon on your order is no longer available, so your order could not be placed. Any amount charged will be refunded.'
+                        : 'There is a problem with the coupon on your order. The store will contact you.';
+                    break;
+
+                case 'lock':
+                    // Transient: the balance was not the problem, so invite a retry rather than claim it was insufficient
+                    $message = $cancelled
+                        ? 'Your gift card was being used by another order, so your order could not be placed. Any amount charged will be refunded. Please try again.'
+                        : 'There is a problem with the gift card on your order. The store will contact you.';
+                    break;
+
+                case 'balance':
+                    $message = $cancelled
+                        ? 'Your gift card balance was insufficient, so your order could not be placed. Any amount charged will be refunded.'
+                        : 'There is a problem with the gift card on your order. The store will contact you.';
+                    break;
+
+                default:
+                    $message = $cancelled
+                        ? 'Your order could not be placed. Any amount charged will be refunded.'
+                        : 'There is a problem with your order. The store will contact you.';
+                    break;
             }
 
             $this->add_notice($message, 'error');
