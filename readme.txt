@@ -3,7 +3,7 @@ Contributors: razorpay
 Tags: razorpay, payments, india, woocommerce, curlec, malaysia, ecommerce, international, cross border
 Requires at least: 3.9.2
 Tested up to: 7.1.0
-Stable tag: 4.9.1
+Stable tag: 4.9.2
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
@@ -68,6 +68,10 @@ Razorpay is available for Store Owners and Merchants in
 * Switches from WooCommerce side currency conversion to Razorpay's native multi currency support.
 
 == Changelog ==
+
+= 4.9.2 =
+* Security: a gift card in Magic Checkout can no longer be spent on two orders at the same time. An order is stopped if its gift card cannot be reserved.
+* Security: abandoned cart requests in Magic Checkout are now tied to the shopper's own session and Razorpay order.
 
 = 4.9.1 =
 * Security: Magic Checkout cart, order and abandoned cart requests from the store page now need a valid WordPress nonce.
